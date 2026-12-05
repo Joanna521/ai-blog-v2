@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="AI Blog v2 - 基于 Go + Vue3 的智能博客系统" />
+    <meta name="theme-color" content="#42b883" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <title>AI Blog v2</title>
+    <style>
+      html,
+      body,
+      #app {
+        height: 100%;
+        margin: 0;
+        padding: 0;
+      }
+      body {
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto,
+          'Helvetica Neue', Arial, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+        -webkit-font-smoothing: antialiased;
+        -moz-osx-font-smoothing: grayscale;
+        background-color: #f6f7f9;
+        color: #2c3e50;
+      }
+      #app-loading {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        height: 100vh;
+        font-size: 16px;
+        color: #8a94a6;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app">
+      <div id="app-loading">加载中...</div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
