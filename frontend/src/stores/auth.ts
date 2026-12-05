@@ -1,181 +1,235 @@
+/**
+ * 认证状态管理（Pinia Store）
+ *
+ * 职责：
+ *  1. 维护登录态（token + 当前用户信息）
+ *  2. 提供 login / logout / fetchProfile 等动作
+ *  3. 将 token 持久化到 localStorage，刷新页面后自动恢复
+ *  4. 内置 axios 实例，自动为请求附加 Authorization 头，401 时自动清理登录态
+ *
+ * 使用示例：
+ *   const auth = useAuthStore()
+ *   await auth.login({ username: 'admin', password: '123456' })
+ */
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
-import axios, { type AxiosInstance } from 'axios'
+import axios, {
+  type AxiosInstance,
+  type AxiosResponse,
+  type InternalAxiosRequestConfig,
+} from 'axios'
 
-/** 用户信息 */
+/* ------------------------------------------------------------------ */
+/* 类型定义                                                             */
+/* ------------------------------------------------------------------ */
+
+/** 当前登录用户信息，字段与后端 user 实体对应 */
 export interface UserInfo {
   id: number
   username: string
   email: string
-  avatar?: string
-  bio?: string
-  role?: string
+  nickname: string
+  avatar: string
+  role: string
   createdAt?: string
 }
 
-/** 登录参数 */
+/** 登录请求参数 */
 export interface LoginPayload {
   username: string
   password: string
 }
 
-/** 注册参数 */
+/** 注册请求参数 */
 export interface RegisterPayload {
   username: string
-  email: string
   password: string
+  email?: string
+  nickname?: string
 }
 
-/** 登录 / 注册接口返回 */
-export interface AuthResult {
+/** 登录接口返回结果 */
+export interface LoginResult {
   token: string
   user: UserInfo
 }
 
-const TOKEN_KEY = 'ai_blog_v2_token'
-const USER_KEY = 'ai_blog_v2_user'
+/** 后端统一响应包装（兼容裸对象返回） */
+interface ApiEnvelope<T> {
+  code?: number
+  message?: string
+  msg?: string
+  data?: T
+}
 
-const env = ((import.meta as any).env || {}) as Record<string, string | undefined>
+/* ------------------------------------------------------------------ */
+/* 常量与本地存储 key                                                   */
+/* ------------------------------------------------------------------ */
 
-/** 独立的 axios 实例，自动携带 token */
-const http: AxiosInstance = axios.create({
-  baseURL: env.VITE_API_BASE || '/api',
+const TOKEN_KEY = 'ai-blog-v2:token'
+const USER_KEY = 'ai-blog-v2:user'
+
+/* ------------------------------------------------------------------ */
+/* 内置 axios 实例                                                      */
+/* ------------------------------------------------------------------ */
+
+export const authHttp: AxiosInstance = axios.create({
+  baseURL: '/api',
   timeout: 15000,
-  headers: { 'Content-Type': 'application/json' },
+  headers: {
+    'Content-Type': 'application/json',
+  },
 })
 
-http.interceptors.request.use((config) => {
-  const tk = localStorage.getItem(TOKEN_KEY)
-  if (tk && config.headers) {
-    config.headers.Authorization = 'Bearer ' + tk
-  }
-  return config
-})
-
-/** 统一解包后端响应：兼容 { code, data, message } 与裸数据两种格式 */
-function unwrap<T>(payload: any): T {
-  if (payload && typeof payload === 'object' && 'code' in payload) {
-    const code = Number(payload.code)
-    if (code !== 0 && code !== 200) {
-      throw new Error(payload.message || '请求失败')
+// 请求拦截：自动注入 token
+authHttp.interceptors.request.use(
+  (config: InternalAxiosRequestConfig) => {
+    const token = window.localStorage.getItem(TOKEN_KEY)
+    if (token) {
+      config.headers.set('Authorization', `Bearer ${token}`)
     }
-    return payload.data as T
+    return config
+  },
+  (error) => Promise.reject(error),
+)
+
+// 响应拦截：401 时清理本地登录态
+authHttp.interceptors.response.use(
+  (response: AxiosResponse) => response,
+  (error) => {
+    const status = error?.response?.status
+    if (status === 401) {
+      window.localStorage.removeItem(TOKEN_KEY)
+      window.localStorage.removeItem(USER_KEY)
+    }
+    return Promise.reject(error)
+  },
+)
+
+/**
+ * 统一解包后端响应：
+ *  - 若返回 { code, message, data } 包装体，则校验 code 并取出 data
+ *  - 否则原样返回
+ */
+function unwrap<T>(payload: unknown): T {
+  if (payload && typeof payload === 'object' && 'data' in (payload as Record<string, unknown>)) {
+    const envelope = payload as ApiEnvelope<T>
+    const code = envelope.code
+    if (code !== undefined && code !== 0 && code !== 200) {
+      throw new Error(envelope.message || envelope.msg || '请求失败')
+    }
+    return (envelope.data as T) ?? (undefined as unknown as T)
   }
   return payload as T
 }
 
-/** 把后端返回的用户对象归一化成前端结构（兼容 snake_case） */
-function normalizeUser(raw: any): UserInfo {
-  return {
-    id: Number(raw?.id ?? 0),
-    username: String(raw?.username ?? ''),
-    email: String(raw?.email ?? ''),
-    avatar: raw?.avatar ? String(raw.avatar) : '',
-    bio: raw?.bio ? String(raw.bio) : '',
-    role: raw?.role ? String(raw.role) : 'user',
-    createdAt: raw?.created_at ? String(raw.created_at) : undefined,
+/** 从 axios 错误中提取可读的错误信息 */
+function resolveErrorMessage(error: unknown, fallback = '操作失败，请稍后重试'): string {
+  if (axios.isAxiosError(error)) {
+    const data = error.response?.data as ApiEnvelope<unknown> | undefined
+    const message = data?.message || data?.msg
+    if (message) return message
+    if (error.code === 'ECONNABORTED') return '请求超时，请检查网络'
+    if (!error.response) return '无法连接服务器'
+    return `请求失败（HTTP ${error.response.status}）`
   }
+  if (error instanceof Error && error.message) return error.message
+  return fallback
 }
 
-function readErrorMessage(err: unknown): string {
-  if (axios.isAxiosError(err)) {
-    const data: any = err.response?.data
-    if (data && typeof data === 'object' && data.message) return String(data.message)
-    if (err.response) return '请求失败（HTTP ' + err.response.status + '）'
-    return '网络异常，请稍后重试'
-  }
-  if (err instanceof Error) return err.message
-  return '未知错误'
-}
+/* ------------------------------------------------------------------ */
+/* Store                                                               */
+/* ------------------------------------------------------------------ */
 
 export const useAuthStore = defineStore('auth', () => {
-  const token = ref<string>(localStorage.getItem(TOKEN_KEY) || '')
+  /* ---------------------------- state ---------------------------- */
+  const token = ref<string>('')
   const user = ref<UserInfo | null>(null)
-  const loading = ref(false)
-  const error = ref<string>('')
+  /** 登录/拉取资料请求进行中 */
+  const loading = ref<boolean>(false)
+  /** 最近一次错误信息，供页面直接展示 */
+  const errorMessage = ref<string>('')
 
-  const isLoggedIn = computed(() => !!token.value)
-  const isAdmin = computed(() => user.value?.role === 'admin' || user.value?.role === 'owner')
-  const displayName = computed(() => user.value?.username || '未登录')
-  const avatar = computed(() => user.value?.avatar || '')
+  /* --------------------------- getters --------------------------- */
+  const isLoggedIn = computed<boolean>(() => Boolean(token.value))
+  const nickname = computed<string>(() => user.value?.nickname || user.value?.username || '')
+  const isAdmin = computed<boolean>(() => user.value?.role === 'admin' || user.value?.role === 'owner')
 
-  function persist(): void {
-    if (token.value) {
-      localStorage.setItem(TOKEN_KEY, token.value)
+  /* -------------------------- helpers ---------------------------- */
+
+  function persistToken(value: string): void {
+    token.value = value
+    if (value) {
+      window.localStorage.setItem(TOKEN_KEY, value)
     } else {
-      localStorage.removeItem(TOKEN_KEY)
-    }
-    if (user.value) {
-      localStorage.setItem(USER_KEY, JSON.stringify(user.value))
-    } else {
-      localStorage.removeItem(USER_KEY)
+      window.localStorage.removeItem(TOKEN_KEY)
     }
   }
 
-  /** 从 localStorage 恢复登录态（store 创建时自动执行一次） */
+  function persistUser(value: UserInfo | null): void {
+    user.value = value
+    if (value) {
+      window.localStorage.setItem(USER_KEY, JSON.stringify(value))
+    } else {
+      window.localStorage.removeItem(USER_KEY)
+    }
+  }
+
+  /** 从 localStorage 恢复登录态（应用启动时调用一次） */
   function restore(): void {
-    token.value = localStorage.getItem(TOKEN_KEY) || ''
-    const raw = localStorage.getItem(USER_KEY)
-    if (raw) {
+    const rawToken = window.localStorage.getItem(TOKEN_KEY)
+    const rawUser = window.localStorage.getItem(USER_KEY)
+    if (rawToken) {
+      token.value = rawToken
+    }
+    if (rawUser) {
       try {
-        user.value = JSON.parse(raw) as UserInfo
+        user.value = JSON.parse(rawUser) as UserInfo
       } catch {
+        window.localStorage.removeItem(USER_KEY)
         user.value = null
       }
-    } else {
-      user.value = null
     }
   }
 
-  function setAuth(result: AuthResult): void {
-    token.value = result.token || ''
-    user.value = result.user || null
-    persist()
+  function clearError(): void {
+    errorMessage.value = ''
   }
 
-  function clearAuth(): void {
-    token.value = ''
-    user.value = null
-    error.value = ''
-    persist()
-  }
+  /* --------------------------- actions --------------------------- */
 
   /** 登录 */
   async function login(payload: LoginPayload): Promise<boolean> {
     loading.value = true
-    error.value = ''
+    clearError()
     try {
-      const res = await http.post('/auth/login', payload)
-      const data = unwrap<any>(res.data) || {}
-      const nextToken = String(data.token || data.access_token || '')
-      const rawUser = data.user || data.profile || data
-      setAuth({ token: nextToken, user: normalizeUser(rawUser) })
+      const res = await authHttp.post<unknown>('/auth/login', payload)
+      const result = unwrap<LoginResult>(res.data)
+      if (!result || !result.token) {
+        throw new Error('登录响应缺少 token')
+      }
+      persistToken(result.token)
+      persistUser(result.user ?? null)
       return true
-    } catch (e) {
-      error.value = readErrorMessage(e)
+    } catch (error) {
+      errorMessage.value = resolveErrorMessage(error, '登录失败')
+      persistToken('')
+      persistUser(null)
       return false
     } finally {
       loading.value = false
     }
   }
 
-  /** 注册（若后端未直接下发 token，则注册成功后自动登录一次） */
+  /** 注册（后端未实现时也不影响页面运行） */
   async function register(payload: RegisterPayload): Promise<boolean> {
     loading.value = true
-    error.value = ''
+    clearError()
     try {
-      const res = await http.post('/auth/register', payload)
-      const data = unwrap<any>(res.data) || {}
-      const nextToken = String(data.token || data.access_token || '')
-      if (nextToken) {
-        const rawUser = data.user || data.profile || data
-        setAuth({ token: nextToken, user: normalizeUser(rawUser) })
-      } else {
-        await login({ username: payload.username, password: payload.password })
-      }
+      await authHttp.post<unknown>('/auth/register', payload)
       return true
-    } catch (e) {
-      error.value = readErrorMessage(e)
+    } catch (error) {
+      errorMessage.value = resolveErrorMessage(error, '注册失败')
       return false
     } finally {
       loading.value = false
@@ -186,51 +240,82 @@ export const useAuthStore = defineStore('auth', () => {
   async function fetchProfile(): Promise<UserInfo | null> {
     if (!token.value) return null
     loading.value = true
-    error.value = ''
+    clearError()
     try {
-      const res = await http.get('/auth/profile')
-      const data = unwrap<any>(res.data) || {}
-      user.value = normalizeUser(data.user || data)
-      persist()
-      return user.value
-    } catch (e) {
-      error.value = readErrorMessage(e)
+      const res = await authHttp.get<unknown>('/auth/profile')
+      const info = unwrap<UserInfo>(res.data)
+      if (info) {
+        persistUser(info)
+      }
+      return info
+    } catch (error) {
+      // token 失效则直接登出，避免页面停留在假登录态
+      if (axios.isAxiosError(error) && error.response?.status === 401) {
+        logout()
+      } else {
+        errorMessage.value = resolveErrorMessage(error, '获取用户信息失败')
+      }
       return null
     } finally {
       loading.value = false
     }
   }
 
-  /** 退出登录 */
-  async function logout(): Promise<void> {
-    if (token.value) {
-      try {
-        await http.post('/auth/logout')
-      } catch {
-        // 忽略登出接口异常，本地状态照常清理
-      }
+  /** 修改密码 */
+  async function changePassword(oldPassword: string, newPassword: string): Promise<boolean> {
+    loading.value = true
+    clearError()
+    try {
+      await authHttp.post<unknown>('/auth/password', {
+        old_password: oldPassword,
+        new_password: newPassword,
+      })
+      return true
+    } catch (error) {
+      errorMessage.value = resolveErrorMessage(error, '修改密码失败')
+      return false
+    } finally {
+      loading.value = false
     }
-    clearAuth()
   }
 
+  /** 登出：清空状态与本地存储 */
+  function logout(): void {
+    persistToken('')
+    persistUser(null)
+    errorMessage.value = ''
+  }
+
+  /** 初始化：恢复登录态并尝试刷新用户资料 */
+  async function init(): Promise<void> {
+    restore()
+    if (token.value) {
+      await fetchProfile()
+    }
+  }
+
+  // 应用启动时自动恢复一次登录态
   restore()
 
   return {
+    // state
     token,
     user,
     loading,
-    error,
+    errorMessage,
+    // getters
     isLoggedIn,
+    nickname,
     isAdmin,
-    displayName,
-    avatar,
-    setAuth,
-    clearAuth,
-    restore,
+    // actions
     login,
     register,
-    logout,
     fetchProfile,
+    changePassword,
+    logout,
+    restore,
+    init,
+    clearError,
   }
 })
 
