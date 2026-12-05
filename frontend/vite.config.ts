@@ -1,84 +1,67 @@
+import { defineConfig } from 'vite'
+import vue from '@vitejs/plugin-vue'
 import { fileURLToPath, URL } from 'node:url'
 
-import { defineConfig, loadEnv } from 'vite'
-import vue from '@vitejs/plugin-vue'
+// 后端 Go 服务地址（backend/cmd/main.go 监听 :8080）。
+// 前端所有 /api 请求都会被代理到该地址，避免开发期跨域问题。
+const GO_BACKEND = 'http://127.0.0.1:8080'
 
-// https://vitejs.dev/config/
-export default defineConfig(({ mode }) => {
-  const env = loadEnv(mode, process.cwd(), '')
+export default defineConfig({
+  plugins: [vue()],
 
-  const apiTarget = env.VITE_API_TARGET || 'http://127.0.0.1:8080'
-  const port = Number(env.VITE_PORT || 5173)
-  const strictPort = String(env.VITE_STRICT_PORT || 'false') === 'true'
+  resolve: {
+    alias: {
+      // 使用 @/ 指向 src，例如 import Home from '@/views/Home.vue'
+      '@': fileURLToPath(new URL('./src', import.meta.url))
+    }
+  },
 
-  return {
-    plugins: [vue()],
+  server: {
+    host: '0.0.0.0',
+    port: 5173,
+    strictPort: false,
+    open: false,
+    proxy: {
+      // 认证、文章、标签、评论等接口统一走 /api 前缀
+      '/api': {
+        target: GO_BACKEND,
+        changeOrigin: true
+        // 后端路由本身已带 /api 前缀，因此不需要 rewrite
+      }
+    }
+  },
 
-    resolve: {
-      alias: {
-        '@': fileURLToPath(new URL('./src', import.meta.url)),
-      },
-      extensions: ['.ts', '.js', '.vue', '.json'],
-    },
+  preview: {
+    host: '0.0.0.0',
+    port: 4173
+  },
 
-    server: {
-      host: env.VITE_HOST || '0.0.0.0',
-      port,
-      strictPort,
-      open: String(env.VITE_OPEN || 'false') === 'true',
-      proxy: {
-        '/api': {
-          target: apiTarget,
-          changeOrigin: true,
-          ws: true,
-        },
-        '/uploads': {
-          target: apiTarget,
-          changeOrigin: true,
-        },
-        '/healthz': {
-          target: apiTarget,
-          changeOrigin: true,
-        },
-      },
-    },
+  build: {
+    outDir: 'dist',
+    assetsDir: 'assets',
+    sourcemap: false,
+    cssCodeSplit: true,
+    chunkSizeWarningLimit: 1024,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          vendor: ['vue', 'vue-router', 'pinia'],
+          http: ['axios']
+        }
+      }
+    }
+  },
 
-    css: {
-      preprocessorOptions: {
-        scss: {
-          additionalData: '',
-        },
-      },
-    },
+  css: {
+    devSourcemap: true
+  },
 
-    build: {
-      outDir: 'dist',
-      assetsDir: 'assets',
-      sourcemap: mode !== 'production',
-      target: 'es2020',
-      chunkSizeWarningLimit: 1024,
-      rollupOptions: {
-        output: {
-          manualChunks: {
-            vue: ['vue', 'vue-router', 'pinia'],
-            http: ['axios'],
-            markdown: ['markdown-it', 'markdown-it-anchor', 'highlight.js'],
-          },
-        },
-      },
-    },
+  esbuild: {
+    target: 'es2020'
+  },
 
-    preview: {
-      host: env.VITE_HOST || '0.0.0.0',
-      port: Number(env.VITE_PREVIEW_PORT || 4173),
-    },
-
-    define: {
-      __APP_VERSION__: JSON.stringify(env.VITE_APP_VERSION || '2.0.0'),
-    },
-
-    esbuild: {
-      drop: mode === 'production' ? ['console', 'debugger'] : [],
-    },
+  define: {
+    // 便于在代码中判断运行环境
+    __APP_VERSION__: JSON.stringify('1.0.0')
   }
 })

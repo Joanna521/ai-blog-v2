@@ -1,14 +1,15 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -17,695 +18,741 @@ import (
 // ---------------------------------------------------------------------------
 
 const (
-	// MaxTagNameLength 标签名称最大长度（按字符计算）
+	// MaxTagNameLength 标签名称最大长度（按 rune 计算）
 	MaxTagNameLength = 32
-	// MaxTagSlugLength 标签 slug 最大长度
-	MaxTagSlugLength = 48
-	// DefaultTagColor 未指定颜色时使用的默认色值
-	DefaultTagColor = "#5B8DEF"
-	// DefaultTagPageSize 标签分页默认每页数量
-	DefaultTagPageSize = 20
-	// MaxTagPageSize 标签分页允许的最大每页数量
-	MaxTagPageSize = 100
-	// TagSlugSeparator slug 分隔符
-	TagSlugSeparator = "-"
-
-	// 允许的排序字段
-	TagSortByCreatedAt    = "created_at"
-	TagSortByName         = "name"
-	TagSortByArticleCount = "article_count"
-
-	// slugUniquenessRetry slug 去重时的最大尝试次数
-	slugUniquenessRetry = 50
+	// MaxTagDescriptionLength 标签描述最大长度（按 rune 计算）
+	MaxTagDescriptionLength = 200
+	// DefaultTagPageSize 默认分页大小
+	DefaultTagPageSize = 50
+	// DefaultTagColor 默认标签颜色
+	DefaultTagColor = "#409eff"
 )
 
 // ---------------------------------------------------------------------------
-// 错误定义
+// 业务错误
 // ---------------------------------------------------------------------------
 
 var (
-	// ErrRecordNotFound dao 层未找到记录时返回的哨兵错误
-	ErrRecordNotFound = errors.New("record not found")
-	// ErrTagServiceNotReady TagService 依赖未注入
-	ErrTagServiceNotReady = errors.New("tag service is not initialized")
-	// ErrInvalidTagID 非法标签 ID
-	ErrInvalidTagID = errors.New("invalid tag id")
-	// ErrInvalidArticleID 非法文章 ID
-	ErrInvalidArticleID = errors.New("invalid article id")
-	// ErrTagNameRequired 标签名称为空
-	ErrTagNameRequired = errors.New("tag name is required")
-	// ErrTagNameTooLong 标签名称过长
-	ErrTagNameTooLong = fmt.Errorf("tag name must be at most %d characters", MaxTagNameLength)
-	// ErrTagAlreadyExists 标签名称或 slug 已存在
+	ErrTagNotFound      = errors.New("tag not found")
+	ErrTagInvalidID     = errors.New("invalid tag id")
+	ErrTagNameRequired  = errors.New("tag name is required")
+	ErrTagNameTooLong   = errors.New("tag name is too long")
+	ErrTagDescTooLong   = errors.New("tag description is too long")
+	ErrTagInvalidName   = errors.New("tag name must contain letters, digits or chinese characters")
+	ErrTagInvalidColor  = errors.New("tag color must be a hex color such as #ff8800")
 	ErrTagAlreadyExists = errors.New("tag already exists")
-	// ErrTagNotFound 标签不存在
-	ErrTagNotFound = errors.New("tag not found")
-	// ErrTagInUse 标签仍被文章引用，不允许删除
-	ErrTagInUse = errors.New("tag is still referenced by articles")
-)
-
-var (
-	// slugInvalidPattern 仅保留数字、小写字母与汉字，其余字符统一替换为分隔符
-	slugInvalidPattern = regexp.MustCompile(`[^0-9a-z\p{Han}]+`)
-	// hexColorPattern 校验 #RRGGBB 形式的颜色
-	hexColorPattern = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
+	ErrTagInUse         = errors.New("tag is still referenced by articles")
+	ErrTagRepoNil       = errors.New("tag repository is not initialized")
 )
 
 // ---------------------------------------------------------------------------
-// 模型
+// 实体与入参
 // ---------------------------------------------------------------------------
 
 // Tag 标签实体
 type Tag struct {
-	ID           int64     `json:"id"`
-	Name         string    `json:"name"`
-	Slug         string    `json:"slug"`
-	Color        string    `json:"color"`
-	Description  string    `json:"description"`
-	ArticleCount int64     `json:"article_count"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	ID          uint64    `json:"id"`
+	Name        string    `json:"name"`
+	Slug        string    `json:"slug"`
+	Description string    `json:"description"`
+	Color       string    `json:"color"`
+	PostCount   int       `json:"post_count"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 
-// TagInput 创建 / 更新标签的输入
-type TagInput struct {
+// Clone 返回标签副本，避免外部直接修改内部数据
+func (t *Tag) Clone() *Tag {
+	if t == nil {
+		return nil
+	}
+	cp := *t
+	return &cp
+}
+
+// TagCreateInput 创建标签入参
+type TagCreateInput struct {
 	Name        string `json:"name"`
-	Slug        string `json:"slug"`
-	Color       string `json:"color"`
 	Description string `json:"description"`
+	Color       string `json:"color"`
+}
+
+// TagUpdateInput 更新标签入参（nil 表示不修改该字段）
+type TagUpdateInput struct {
+	Name        *string `json:"name"`
+	Description *string `json:"description"`
+	Color       *string `json:"color"`
 }
 
 // TagQuery 标签列表查询条件
 type TagQuery struct {
-	Keyword  string `json:"keyword"`
-	Page     int    `json:"page"`
-	PageSize int    `json:"page_size"`
-	SortBy   string `json:"sort_by"`
-}
-
-// TagPage 标签分页结果
-type TagPage struct {
-	Items    []Tag `json:"items"`
-	Total    int64 `json:"total"`
-	Page     int   `json:"page"`
-	PageSize int   `json:"page_size"`
+	Keyword string // 名称 / slug / 描述 模糊匹配
+	SortBy  string // name(默认) | created_at | post_count
+	Desc    bool   // 是否倒序
+	Limit   int
+	Offset  int
 }
 
 // ---------------------------------------------------------------------------
-// 数据访问接口（由 internal/dao 实现，便于单元测试替换）
+// 工具函数
 // ---------------------------------------------------------------------------
 
-// TagRepository 标签表数据访问接口
-type TagRepository interface {
-	Create(tag *Tag) error
-	Update(tag *Tag) error
-	Delete(id int64) error
-	FindByID(id int64) (*Tag, error)
-	FindByName(name string) (*Tag, error)
-	FindBySlug(slug string) (*Tag, error)
-	List(q TagQuery) ([]Tag, int64, error)
-	ListAll() ([]Tag, error)
-	IncrementArticleCount(id int64, delta int) error
+var (
+	hexColorPattern    = regexp.MustCompile(`^#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})$`)
+	slugInvalidPattern = regexp.MustCompile(`[^a-z0-9\p{Han}-]+`)
+	slugDashPattern    = regexp.MustCompile(`-{2,}`)
+)
+
+// NormalizeTagName 规范化标签名：去掉首尾空白并压缩内部连续空白
+func NormalizeTagName(raw string) string {
+	return strings.Join(strings.Fields(strings.TrimSpace(raw)), " ")
 }
 
-// ArticleTagRepository 文章-标签关联表数据访问接口
-type ArticleTagRepository interface {
-	ReplaceTags(articleID int64, tagIDs []int64) error
-	ListTagIDs(articleID int64) ([]int64, error)
-	ListTags(articleID int64) ([]Tag, error)
-	DeleteByArticle(articleID int64) error
-	DeleteByTag(tagID int64) error
-	DeleteByArticleAndTag(articleID, tagID int64) error
-	CountByTag(tagID int64) (int64, error)
+// Slugify 将标签名转换为 URL 友好的 slug，支持中文
+func Slugify(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.ReplaceAll(s, " ", "-")
+	s = slugInvalidPattern.ReplaceAllString(s, "-")
+	s = slugDashPattern.ReplaceAllString(s, "-")
+	s = strings.Trim(s, "-")
+	if s == "" {
+		s = fmt.Sprintf("tag-%d", time.Now().UnixNano()%1000000)
+	}
+	return s
 }
 
-// ---------------------------------------------------------------------------
-// TagService
-// ---------------------------------------------------------------------------
-
-// TagService 标签业务逻辑
-type TagService struct {
-	tagRepo     TagRepository
-	articleTags ArticleTagRepository
-}
-
-// NewTagService 构造标签服务；articleTags 允许为 nil（此时跳过关联表相关逻辑）
-func NewTagService(tagRepo TagRepository, articleTags ArticleTagRepository) *TagService {
-	return &TagService{tagRepo: tagRepo, articleTags: articleTags}
-}
-
-func (s *TagService) ensureReady() error {
-	if s == nil || s.tagRepo == nil {
-		return ErrTagServiceNotReady
+// ValidateTagName 校验标签名
+func ValidateTagName(name string) error {
+	name = NormalizeTagName(name)
+	if name == "" {
+		return ErrTagNameRequired
+	}
+	if utf8.RuneCountInString(name) > MaxTagNameLength {
+		return ErrTagNameTooLong
+	}
+	hasValidChar := false
+	for _, r := range name {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			hasValidChar = true
+			break
+		}
+	}
+	if !hasValidChar {
+		return ErrTagInvalidName
 	}
 	return nil
 }
 
-// CreateTag 创建标签：自动规范化名称、生成唯一 slug、补全默认颜色
-func (s *TagService) CreateTag(in TagInput) (*Tag, error) {
-	if err := s.ensureReady(); err != nil {
+// ValidateDescription 校验标签描述长度
+func ValidateDescription(desc string) error {
+	if utf8.RuneCountInString(strings.TrimSpace(desc)) > MaxTagDescriptionLength {
+		return ErrTagDescTooLong
+	}
+	return nil
+}
+
+// ValidateColor 校验十六进制颜色，空字符串视为合法（使用默认值）
+func ValidateColor(color string) error {
+	if strings.TrimSpace(color) == "" {
+		return nil
+	}
+	if !hexColorPattern.MatchString(strings.TrimSpace(color)) {
+		return ErrTagInvalidColor
+	}
+	return nil
+}
+
+// sortTags 按指定字段排序
+func sortTags(tags []*Tag, sortBy string, desc bool) {
+	less := func(a, b *Tag) bool {
+		switch strings.ToLower(sortBy) {
+		case "post_count":
+			if a.PostCount != b.PostCount {
+				return a.PostCount < b.PostCount
+			}
+			return a.ID < b.ID
+		case "created_at":
+			if !a.CreatedAt.Equal(b.CreatedAt) {
+				return a.CreatedAt.Before(b.CreatedAt)
+			}
+			return a.ID < b.ID
+		default:
+			if a.Name != b.Name {
+				return a.Name < b.Name
+			}
+			return a.ID < b.ID
+		}
+	}
+	sort.SliceStable(tags, func(i, j int) bool {
+		if desc {
+			return less(tags[j], tags[i])
+		}
+		return less(tags[i], tags[j])
+	})
+}
+
+// ---------------------------------------------------------------------------
+// 仓储接口 + 内存实现（后续可替换为 dao 层 GORM 实现）
+// ---------------------------------------------------------------------------
+
+// TagRepository 标签数据访问接口
+type TagRepository interface {
+	List(ctx context.Context, q TagQuery) ([]*Tag, int, error)
+	FindByID(ctx context.Context, id uint64) (*Tag, error)
+	FindBySlug(ctx context.Context, slug string) (*Tag, error)
+	FindByName(ctx context.Context, name string) (*Tag, error)
+	Insert(ctx context.Context, tag *Tag) error
+	Update(ctx context.Context, tag *Tag) error
+	Delete(ctx context.Context, id uint64) error
+	AdjustPostCount(ctx context.Context, id uint64, delta int) error
+}
+
+// MemoryTagRepository 基于内存的标签仓储实现，用于开发调试与单元测试
+type MemoryTagRepository struct {
+	mu     sync.RWMutex
+	items  map[uint64]*Tag
+	nextID uint64
+}
+
+// NewMemoryTagRepository 创建内存标签仓储
+func NewMemoryTagRepository() *MemoryTagRepository {
+	return &MemoryTagRepository{
+		items:  make(map[uint64]*Tag),
+		nextID: 1,
+	}
+}
+
+// List 查询标签列表，返回当前页数据与总数
+func (r *MemoryTagRepository) List(ctx context.Context, q TagQuery) ([]*Tag, int, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	keyword := strings.ToLower(strings.TrimSpace(q.Keyword))
+	matched := make([]*Tag, 0, len(r.items))
+	for _, t := range r.items {
+		if keyword != "" {
+			nameHit := strings.Contains(strings.ToLower(t.Name), keyword)
+			slugHit := strings.Contains(strings.ToLower(t.Slug), keyword)
+			descHit := strings.Contains(strings.ToLower(t.Description), keyword)
+			if !nameHit && !slugHit && !descHit {
+				continue
+			}
+		}
+		matched = append(matched, t.Clone())
+	}
+
+	total := len(matched)
+	sortTags(matched, q.SortBy, q.Desc)
+
+	limit := q.Limit
+	if limit <= 0 {
+		limit = DefaultTagPageSize
+	}
+	offset := q.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > total {
+		offset = total
+	}
+	end := offset + limit
+	if end > total {
+		end = total
+	}
+	return matched[offset:end], total, nil
+}
+
+// FindByID 按 ID 查询
+func (r *MemoryTagRepository) FindByID(ctx context.Context, id uint64) (*Tag, error) {
+	if id == 0 {
+		return nil, ErrTagInvalidID
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	t, ok := r.items[id]
+	if !ok {
+		return nil, ErrTagNotFound
+	}
+	return t.Clone(), nil
+}
+
+// FindBySlug 按 slug 查询
+func (r *MemoryTagRepository) FindBySlug(ctx context.Context, slug string) (*Tag, error) {
+	slug = strings.ToLower(strings.TrimSpace(slug))
+	if slug == "" {
+		return nil, ErrTagNotFound
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	for _, t := range r.items {
+		if strings.EqualFold(t.Slug, slug) {
+			return t.Clone(), nil
+		}
+	}
+	return nil, ErrTagNotFound
+}
+
+// FindByName 按名称查询（忽略大小写）
+func (r *MemoryTagRepository) FindByName(ctx context.Context, name string) (*Tag, error) {
+	name = NormalizeTagName(name)
+	if name == "" {
+		return nil, ErrTagNotFound
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	for _, t := range r.items {
+		if strings.EqualFold(t.Name, name) {
+			return t.Clone(), nil
+		}
+	}
+	return nil, ErrTagNotFound
+}
+
+// Insert 新增标签
+func (r *MemoryTagRepository) Insert(ctx context.Context, tag *Tag) error {
+	if tag == nil {
+		return ErrTagNameRequired
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	for _, exist := range r.items {
+		if strings.EqualFold(exist.Slug, tag.Slug) {
+			return ErrTagAlreadyExists
+		}
+	}
+
+	if tag.ID == 0 {
+		tag.ID = r.nextID
+		r.nextID++
+	} else if tag.ID >= r.nextID {
+		r.nextID = tag.ID + 1
+	}
+
+	now := time.Now()
+	if tag.CreatedAt.IsZero() {
+		tag.CreatedAt = now
+	}
+	tag.UpdatedAt = now
+	r.items[tag.ID] = tag.Clone()
+	return nil
+}
+
+// Update 更新标签
+func (r *MemoryTagRepository) Update(ctx context.Context, tag *Tag) error {
+	if tag == nil || tag.ID == 0 {
+		return ErrTagInvalidID
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	exist, ok := r.items[tag.ID]
+	if !ok {
+		return ErrTagNotFound
+	}
+	for _, other := range r.items {
+		if other.ID != tag.ID && strings.EqualFold(other.Slug, tag.Slug) {
+			return ErrTagAlreadyExists
+		}
+	}
+
+	tag.CreatedAt = exist.CreatedAt
+	tag.PostCount = exist.PostCount
+	tag.UpdatedAt = time.Now()
+	r.items[tag.ID] = tag.Clone()
+	return nil
+}
+
+// Delete 删除标签
+func (r *MemoryTagRepository) Delete(ctx context.Context, id uint64) error {
+	if id == 0 {
+		return ErrTagInvalidID
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if _, ok := r.items[id]; !ok {
+		return ErrTagNotFound
+	}
+	delete(r.items, id)
+	return nil
+}
+
+// AdjustPostCount 调整标签下的文章计数（不允许小于 0）
+func (r *MemoryTagRepository) AdjustPostCount(ctx context.Context, id uint64, delta int) error {
+	if id == 0 {
+		return ErrTagInvalidID
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	t, ok := r.items[id]
+	if !ok {
+		return ErrTagNotFound
+	}
+	next := t.PostCount + delta
+	if next < 0 {
+		next = 0
+	}
+	t.PostCount = next
+	t.UpdatedAt = time.Now()
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// 服务层
+// ---------------------------------------------------------------------------
+
+// TagService 标签业务服务
+type TagService struct {
+	repo TagRepository
+	mu   sync.Mutex
+}
+
+// NewTagService 使用内存仓储创建标签服务
+func NewTagService() *TagService {
+	return NewTagServiceWithRepository(NewMemoryTagRepository())
+}
+
+// NewTagServiceWithRepository 使用指定仓储创建标签服务（便于注入 dao 层实现）
+func NewTagServiceWithRepository(repo TagRepository) *TagService {
+	if repo == nil {
+		repo = NewMemoryTagRepository()
+	}
+	return &TagService{repo: repo}
+}
+
+// Repository 返回底层仓储，供其它 service 复用
+func (s *TagService) Repository() TagRepository {
+	if s == nil {
+		return nil
+	}
+	return s.repo
+}
+
+// ListTags 查询标签列表，返回数据与总数
+func (s *TagService) ListTags(ctx context.Context, q TagQuery) ([]*Tag, int, error) {
+	if s == nil || s.repo == nil {
+		return nil, 0, ErrTagRepoNil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if q.Limit <= 0 {
+		q.Limit = DefaultTagPageSize
+	}
+	if q.Limit > 200 {
+		q.Limit = 200
+	}
+	if q.Offset < 0 {
+		q.Offset = 0
+	}
+	return s.repo.List(ctx, q)
+}
+
+// GetTag 按 ID 获取标签
+func (s *TagService) GetTag(ctx context.Context, id uint64) (*Tag, error) {
+	if s == nil || s.repo == nil {
+		return nil, ErrTagRepoNil
+	}
+	if id == 0 {
+		return nil, ErrTagInvalidID
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return s.repo.FindByID(ctx, id)
+}
+
+// GetTagBySlug 按 slug 获取标签
+func (s *TagService) GetTagBySlug(ctx context.Context, slug string) (*Tag, error) {
+	if s == nil || s.repo == nil {
+		return nil, ErrTagRepoNil
+	}
+	if strings.TrimSpace(slug) == "" {
+		return nil, ErrTagNotFound
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return s.repo.FindBySlug(ctx, slug)
+}
+
+// CreateTag 创建标签
+func (s *TagService) CreateTag(ctx context.Context, input TagCreateInput) (*Tag, error) {
+	if s == nil || s.repo == nil {
+		return nil, ErrTagRepoNil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	name := NormalizeTagName(input.Name)
+	if err := ValidateTagName(name); err != nil {
+		return nil, err
+	}
+	if err := ValidateDescription(input.Description); err != nil {
 		return nil, err
 	}
 
-	name, err := NormalizeTagName(in.Name)
-	if err != nil {
+	color := strings.ToLower(strings.TrimSpace(input.Color))
+	if color == "" {
+		color = DefaultTagColor
+	}
+	if err := ValidateColor(color); err != nil {
 		return nil, err
 	}
 
-	existing, err := s.tagRepo.FindByName(name)
-	if err != nil && !errors.Is(err, ErrRecordNotFound) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	existing, err := s.repo.FindByName(ctx, name)
+	if err != nil && !errors.Is(err, ErrTagNotFound) {
 		return nil, err
 	}
 	if existing != nil {
-		return nil, fmt.Errorf("%w: %s", ErrTagAlreadyExists, name)
+		return nil, ErrTagAlreadyExists
 	}
 
 	now := time.Now()
 	tag := &Tag{
-		Name:         name,
-		Color:        NormalizeColor(in.Color),
-		Description:  strings.TrimSpace(in.Description),
-		ArticleCount: 0,
-		CreatedAt:    now,
-		UpdatedAt:    now,
+		Name:        name,
+		Slug:        s.uniqueSlug(ctx, Slugify(name)),
+		Description: strings.TrimSpace(input.Description),
+		Color:       color,
+		PostCount:   0,
+		CreatedAt:   now,
+		UpdatedAt:   now,
 	}
 
-	slug, err := s.uniqueSlug(Slugify(in.Slug), name, 0)
-	if err != nil {
+	if err := s.repo.Insert(ctx, tag); err != nil {
 		return nil, err
 	}
-	tag.Slug = slug
-
-	if err := s.tagRepo.Create(tag); err != nil {
-		return nil, err
-	}
-	return tag, nil
+	return tag.Clone(), nil
 }
 
-// UpdateTag 更新标签，未传字段保持原值
-func (s *TagService) UpdateTag(id int64, in TagInput) (*Tag, error) {
-	if err := s.ensureReady(); err != nil {
-		return nil, err
+// UpdateTag 更新标签
+func (s *TagService) UpdateTag(ctx context.Context, id uint64, input TagUpdateInput) (*Tag, error) {
+	if s == nil || s.repo == nil {
+		return nil, ErrTagRepoNil
 	}
-	if id <= 0 {
-		return nil, ErrInvalidTagID
+	if id == 0 {
+		return nil, ErrTagInvalidID
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
-	tag, err := s.tagRepo.FindByID(id)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	current, err := s.repo.FindByID(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	if tag == nil {
+	if current == nil {
 		return nil, ErrTagNotFound
 	}
 
-	name := tag.Name
-	if strings.TrimSpace(in.Name) != "" {
-		normalized, err := NormalizeTagName(in.Name)
-		if err != nil {
+	if input.Name != nil {
+		newName := NormalizeTagName(*input.Name)
+		if err := ValidateTagName(newName); err != nil {
 			return nil, err
 		}
-		if normalized != tag.Name {
-			other, err := s.tagRepo.FindByName(normalized)
-			if err != nil && !errors.Is(err, ErrRecordNotFound) {
+		if !strings.EqualFold(newName, current.Name) {
+			other, err := s.repo.FindByName(ctx, newName)
+			if err != nil && !errors.Is(err, ErrTagNotFound) {
 				return nil, err
 			}
-			if other != nil && other.ID != tag.ID {
-				return nil, fmt.Errorf("%w: %s", ErrTagAlreadyExists, normalized)
+			if other != nil {
+				return nil, ErrTagAlreadyExists
 			}
-			name = normalized
+			current.Name = newName
+			current.Slug = s.uniqueSlug(ctx, Slugify(newName))
 		}
 	}
 
-	slug, err := s.uniqueSlug(Slugify(in.Slug), name, tag.ID)
-	if err != nil {
-		return nil, err
+	if input.Description != nil {
+		if err := ValidateDescription(*input.Description); err != nil {
+			return nil, err
+		}
+		current.Description = strings.TrimSpace(*input.Description)
 	}
 
-	tag.Name = name
-	tag.Slug = slug
-	if strings.TrimSpace(in.Color) != "" {
-		tag.Color = NormalizeColor(in.Color)
+	if input.Color != nil {
+		color := strings.ToLower(strings.TrimSpace(*input.Color))
+		if color == "" {
+			color = DefaultTagColor
+		}
+		if err := ValidateColor(color); err != nil {
+			return nil, err
+		}
+		current.Color = color
 	}
-	tag.Description = strings.TrimSpace(in.Description)
-	tag.UpdatedAt = time.Now()
 
-	if err := s.tagRepo.Update(tag); err != nil {
+	if err := s.repo.Update(ctx, current); err != nil {
 		return nil, err
 	}
-	return tag, nil
+	return current.Clone(), nil
 }
 
-// DeleteTag 删除标签，仍被文章引用时拒绝删除
-func (s *TagService) DeleteTag(id int64) error {
-	if err := s.ensureReady(); err != nil {
-		return err
+// DeleteTag 删除标签，标签下仍有文章时拒绝删除
+func (s *TagService) DeleteTag(ctx context.Context, id uint64) error {
+	return s.deleteTag(ctx, id, false)
+}
+
+// DeleteTagForce 强制删除标签（忽略文章引用计数）
+func (s *TagService) DeleteTagForce(ctx context.Context, id uint64) error {
+	return s.deleteTag(ctx, id, true)
+}
+
+func (s *TagService) deleteTag(ctx context.Context, id uint64, force bool) error {
+	if s == nil || s.repo == nil {
+		return ErrTagRepoNil
 	}
-	if id <= 0 {
-		return ErrInvalidTagID
+	if id == 0 {
+		return ErrTagInvalidID
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
-	tag, err := s.tagRepo.FindByID(id)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	current, err := s.repo.FindByID(ctx, id)
 	if err != nil {
 		return err
 	}
-	if tag == nil {
+	if current == nil {
 		return ErrTagNotFound
 	}
+	if !force && current.PostCount > 0 {
+		return ErrTagInUse
+	}
+	return s.repo.Delete(ctx, id)
+}
 
-	refs, err := s.countArticleRefs(id, tag.ArticleCount)
+// EnsureTag 按名称获取标签，不存在则创建；用于文章保存时绑定标签
+func (s *TagService) EnsureTag(ctx context.Context, name string) (*Tag, error) {
+	if s == nil || s.repo == nil {
+		return nil, ErrTagRepoNil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	normalized := NormalizeTagName(name)
+	if err := ValidateTagName(normalized); err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	existing, err := s.repo.FindByName(ctx, normalized)
+	if err != nil && !errors.Is(err, ErrTagNotFound) {
+		return nil, err
+	}
+	if existing != nil {
+		return existing.Clone(), nil
+	}
+
+	now := time.Now()
+	tag := &Tag{
+		Name:      normalized,
+		Slug:      s.uniqueSlug(ctx, Slugify(normalized)),
+		Color:     DefaultTagColor,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := s.repo.Insert(ctx, tag); err != nil {
+		return nil, err
+	}
+	return tag.Clone(), nil
+}
+
+// IncreasePostCount 文章数 +1
+func (s *TagService) IncreasePostCount(ctx context.Context, id uint64) error {
+	return s.adjustPostCount(ctx, id, 1)
+}
+
+// DecreasePostCount 文章数 -1
+func (s *TagService) DecreasePostCount(ctx context.Context, id uint64) error {
+	return s.adjustPostCount(ctx, id, -1)
+}
+
+func (s *TagService) adjustPostCount(ctx context.Context, id uint64, delta int) error {
+	if s == nil || s.repo == nil {
+		return ErrTagRepoNil
+	}
+	if id == 0 {
+		return ErrTagInvalidID
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return s.repo.AdjustPostCount(ctx, id, delta)
+}
+
+// CountTags 统计标签总数
+func (s *TagService) CountTags(ctx context.Context) (int, error) {
+	if s == nil || s.repo == nil {
+		return 0, ErrTagRepoNil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	_, total, err := s.repo.List(ctx, TagQuery{Limit: 1, Offset: 0})
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if refs > 0 {
-		return fmt.Errorf("%w: %s", ErrTagInUse, tag.Name)
-	}
-
-	if s.articleTags != nil {
-		if err := s.articleTags.DeleteByTag(id); err != nil {
-			return err
-		}
-	}
-	return s.tagRepo.Delete(id)
+	return total, nil
 }
 
-// GetTag 按 ID 获取标签
-func (s *TagService) GetTag(id int64) (*Tag, error) {
-	if err := s.ensureReady(); err != nil {
-		return nil, err
+// SeedDefaultTags 初始化默认标签（幂等）
+func (s *TagService) SeedDefaultTags(ctx context.Context) error {
+	if s == nil || s.repo == nil {
+		return ErrTagRepoNil
 	}
-	if id <= 0 {
-		return nil, ErrInvalidTagID
-	}
-	tag, err := s.tagRepo.FindByID(id)
-	if err != nil {
-		return nil, err
-	}
-	if tag == nil {
-		return nil, ErrTagNotFound
-	}
-	return tag, nil
-}
-
-// GetTagBySlug 按 slug 获取标签
-func (s *TagService) GetTagBySlug(slug string) (*Tag, error) {
-	if err := s.ensureReady(); err != nil {
-		return nil, err
-	}
-	normalized := strings.TrimSpace(slug)
-	if normalized == "" {
-		return nil, ErrTagNotFound
-	}
-	tag, err := s.tagRepo.FindBySlug(normalized)
-	if err != nil {
-		return nil, err
-	}
-	if tag == nil {
-		return nil, ErrTagNotFound
-	}
-	return tag, nil
-}
-
-// ListTags 分页查询标签
-func (s *TagService) ListTags(q TagQuery) (*TagPage, error) {
-	if err := s.ensureReady(); err != nil {
-		return nil, err
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
-	if q.Page <= 0 {
-		q.Page = 1
-	}
-	if q.PageSize <= 0 {
-		q.PageSize = DefaultTagPageSize
-	}
-	if q.PageSize > MaxTagPageSize {
-		q.PageSize = MaxTagPageSize
-	}
-	q.Keyword = strings.TrimSpace(q.Keyword)
-	q.SortBy = normalizeSortBy(q.SortBy)
-
-	items, total, err := s.tagRepo.List(q)
-	if err != nil {
-		return nil, err
-	}
-	if items == nil {
-		items = []Tag{}
-	}
-	return &TagPage{Items: items, Total: total, Page: q.Page, PageSize: q.PageSize}, nil
-}
-
-// ListAllTags 查询全部标签（按引用数倒序、名称正序），用于前端标签云
-func (s *TagService) ListAllTags() ([]Tag, error) {
-	if err := s.ensureReady(); err != nil {
-		return nil, err
-	}
-	items, err := s.tagRepo.ListAll()
-	if err != nil {
-		return nil, err
-	}
-	if items == nil {
-		items = []Tag{}
-	}
-	SortTags(items)
-	return items, nil
-}
-
-// ResolveTags 按名称解析标签，不存在则自动创建（用于文章保存时批量打标）
-func (s *TagService) ResolveTags(names []string) ([]Tag, error) {
-	if err := s.ensureReady(); err != nil {
-		return nil, err
+	defaults := []TagCreateInput{
+		{Name: "技术", Description: "后端与前端技术分享", Color: "#409eff"},
+		{Name: "随笔", Description: "日常记录与思考", Color: "#67c23a"},
+		{Name: "教程", Description: "手把手教学文章", Color: "#e6a23c"},
 	}
 
-	seen := make(map[string]struct{}, len(names))
-	order := make([]string, 0, len(names))
-	for _, raw := range names {
-		if strings.TrimSpace(raw) == "" {
-			continue
-		}
-		name, err := NormalizeTagName(raw)
-		if err != nil {
-			return nil, err
-		}
-		key := strings.ToLower(name)
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		order = append(order, name)
-	}
-
-	tags := make([]Tag, 0, len(order))
-	for _, name := range order {
-		tag, err := s.findOrCreateByName(name)
-		if err != nil {
-			return nil, err
-		}
-		tags = append(tags, *tag)
-	}
-	return tags, nil
-}
-
-// SyncArticleTags 用名称列表覆盖文章的标签，并同步维护引用计数
-func (s *TagService) SyncArticleTags(articleID int64, names []string) ([]Tag, error) {
-	if err := s.ensureReady(); err != nil {
-		return nil, err
-	}
-	if articleID <= 0 {
-		return nil, ErrInvalidArticleID
-	}
-
-	tags, err := s.ResolveTags(names)
-	if err != nil {
-		return nil, err
-	}
-
-	tagIDs := make([]int64, 0, len(tags))
-	for _, t := range tags {
-		tagIDs = append(tagIDs, t.ID)
-	}
-
-	if s.articleTags != nil {
-		oldIDs, err := s.articleTags.ListTagIDs(articleID)
-		if err != nil {
-			return nil, err
-		}
-		if err := s.articleTags.ReplaceTags(articleID, tagIDs); err != nil {
-			return nil, err
-		}
-		if err := s.adjustArticleCounts(oldIDs, tagIDs); err != nil {
-			return nil, err
-		}
-	}
-	return tags, nil
-}
-
-// AttachTagsToArticle 按标签 ID 覆盖文章标签
-func (s *TagService) AttachTagsToArticle(articleID int64, tagIDs []int64) ([]Tag, error) {
-	if err := s.ensureReady(); err != nil {
-		return nil, err
-	}
-	if articleID <= 0 {
-		return nil, ErrInvalidArticleID
-	}
-
-	seen := make(map[int64]struct{}, len(tagIDs))
-	ids := make([]int64, 0, len(tagIDs))
-	tags := make([]Tag, 0, len(tagIDs))
-	for _, id := range tagIDs {
-		if id <= 0 {
-			continue
-		}
-		if _, ok := seen[id]; ok {
-			continue
-		}
-		tag, err := s.tagRepo.FindByID(id)
-		if err != nil {
-			return nil, err
-		}
-		if tag == nil {
-			return nil, fmt.Errorf("%w: id=%d", ErrTagNotFound, id)
-		}
-		seen[id] = struct{}{}
-		ids = append(ids, id)
-		tags = append(tags, *tag)
-	}
-
-	if s.articleTags != nil {
-		oldIDs, err := s.articleTags.ListTagIDs(articleID)
-		if err != nil {
-			return nil, err
-		}
-		if err := s.articleTags.ReplaceTags(articleID, ids); err != nil {
-			return nil, err
-		}
-		if err := s.adjustArticleCounts(oldIDs, ids); err != nil {
-			return nil, err
-		}
-	}
-	return tags, nil
-}
-
-// ListArticleTags 查询某篇文章的标签
-func (s *TagService) ListArticleTags(articleID int64) ([]Tag, error) {
-	if err := s.ensureReady(); err != nil {
-		return nil, err
-	}
-	if articleID <= 0 {
-		return nil, ErrInvalidArticleID
-	}
-	if s.articleTags == nil {
-		return []Tag{}, nil
-	}
-	items, err := s.articleTags.ListTags(articleID)
-	if err != nil {
-		return nil, err
-	}
-	if items == nil {
-		items = []Tag{}
-	}
-	SortTags(items)
-	return items, nil
-}
-
-// RemoveArticleTag 移除文章的单个标签并回退引用计数
-func (s *TagService) RemoveArticleTag(articleID, tagID int64) error {
-	if err := s.ensureReady(); err != nil {
-		return err
-	}
-	if articleID <= 0 {
-		return ErrInvalidArticleID
-	}
-	if tagID <= 0 {
-		return ErrInvalidTagID
-	}
-	if s.articleTags == nil {
-		return nil
-	}
-	if err := s.articleTags.DeleteByArticleAndTag(articleID, tagID); err != nil {
-		return err
-	}
-	return s.tagRepo.IncrementArticleCount(tagID, -1)
-}
-
-// RemoveArticleTags 清空文章的全部标签
-func (s *TagService) RemoveArticleTags(articleID int64) error {
-	if err := s.ensureReady(); err != nil {
-		return err
-	}
-	if articleID <= 0 {
-		return ErrInvalidArticleID
-	}
-	if s.articleTags == nil {
-		return nil
-	}
-	oldIDs, err := s.articleTags.ListTagIDs(articleID)
-	if err != nil {
-		return err
-	}
-	if err := s.articleTags.DeleteByArticle(articleID); err != nil {
-		return err
-	}
-	return s.adjustArticleCounts(oldIDs, nil)
-}
-
-// ---------------------------------------------------------------------------
-// 内部辅助
-// ---------------------------------------------------------------------------
-
-func (s *TagService) findOrCreateByName(name string) (*Tag, error) {
-	found, err := s.tagRepo.FindByName(name)
-	if err != nil && !errors.Is(err, ErrRecordNotFound) {
-		return nil, err
-	}
-	if found != nil {
-		return found, nil
-	}
-	return s.CreateTag(TagInput{Name: name})
-}
-
-// uniqueSlug 生成唯一 slug，冲突时追加 -2 / -3 后缀
-func (s *TagService) uniqueSlug(base string, name string, excludeID int64) (string, error) {
-	base = TruncateRunes(base, MaxTagSlugLength)
-	if base == "" {
-		base = "tag-" + shortHash(name)
-	}
-
-	candidate := base
-	for i := 2; i <= slugUniquenessRetry; i++ {
-		found, err := s.tagRepo.FindBySlug(candidate)
-		if err != nil && !errors.Is(err, ErrRecordNotFound) {
-			return "", err
-		}
-		if found == nil {
-			return candidate, nil
-		}
-		if excludeID > 0 && found.ID == excludeID {
-			return candidate, nil
-		}
-		suffix := TagSlugSeparator + strconv.Itoa(i)
-		candidate = TruncateRunes(base, MaxTagSlugLength-len(suffix)) + suffix
-	}
-	return "", fmt.Errorf("%w: 无法为 %s 生成唯一 slug", ErrTagAlreadyExists, name)
-}
-
-func (s *TagService) countArticleRefs(tagID int64, fallback int64) (int64, error) {
-	if s.articleTags == nil {
-		if fallback > 0 {
-			return fallback, nil
-		}
-		return 0, nil
-	}
-	return s.articleTags.CountByTag(tagID)
-}
-
-// adjustArticleCounts 根据新旧标签 ID 差异增减引用计数
-func (s *TagService) adjustArticleCounts(oldIDs, newIDs []int64) error {
-	oldCount := countIDs(oldIDs)
-	newCount := countIDs(newIDs)
-
-	for id, old := range oldCount {
-		now := newCount[id]
-		delta := now - old
-		if delta == 0 {
-			continue
-		}
-		if err := s.tagRepo.IncrementArticleCount(id, delta); err != nil {
+	for _, item := range defaults {
+		if _, err := s.EnsureTag(ctx, item.Name); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func countIDs(ids []int64) map[int64]int {
-	m := make(map[int64]int, len(ids))
-	for _, id := range ids {
-		if id <= 0 {
-			continue
+// uniqueSlug 保证 slug 唯一，冲突时追加数字后缀
+func (s *TagService) uniqueSlug(ctx context.Context, base string) string {
+	if base == "" {
+		base = Slugify("tag")
+	}
+	for i := 2; i < 500; i++ {
+		candidate := fmt.Sprintf("%s-%d", base, i)
+		exist, err := s.repo.FindBySlug(ctx, candidate)
+		if err != nil {
+			if errors.Is(err, ErrTagNotFound) {
+				return candidate
+			}
+			return base
 		}
-		m[id]++
-	}
-	return m
-}
-
-// ---------------------------------------------------------------------------
-// 公共工具函数
-// ---------------------------------------------------------------------------
-
-// SortTags 按引用数倒序、名称正序排序
-func SortTags(items []Tag) {
-	sort.SliceStable(items, func(i, j int) bool {
-		if items[i].ArticleCount != items[j].ArticleCount {
-			return items[i].ArticleCount > items[j].ArticleCount
+		if exist == nil {
+			return candidate
 		}
-		return items[i].Name < items[j].Name
-	})
-}
-
-// NormalizeTagName 规范化标签名称：压缩空白、去首尾空格、长度校验
-func NormalizeTagName(raw string) (string, error) {
-	name := strings.Join(strings.Fields(strings.TrimSpace(raw)), " ")
-	if name == "" {
-		return "", ErrTagNameRequired
 	}
-	if utf8.RuneCountInString(name) > MaxTagNameLength {
-		return "", ErrTagNameTooLong
-	}
-	return name, nil
-}
-
-// Slugify 将任意字符串转换为 slug（保留数字、小写字母与汉字）
-func Slugify(raw string) string {
-	s := strings.ToLower(strings.TrimSpace(raw))
-	s = slugInvalidPattern.ReplaceAllString(s, TagSlugSeparator)
-	s = strings.Trim(s, TagSlugSeparator)
-	return TruncateRunes(s, MaxTagSlugLength)
-}
-
-// NormalizeColor 规范化颜色值，非法或为空时返回默认色
-func NormalizeColor(raw string) string {
-	c := strings.TrimSpace(raw)
-	if c == "" {
-		return DefaultTagColor
-	}
-	if !strings.HasPrefix(c, "#") {
-		c = "#" + c
-	}
-	if len(c) == 4 {
-		expanded := "#" + string([]byte{c[1], c[1], c[2], c[2], c[3], c[3]})
-		if hexColorPattern.MatchString(expanded) {
-			return strings.ToLower(expanded)
-		}
-		return DefaultTagColor
-	}
-	if hexColorPattern.MatchString(c) {
-		return strings.ToLower(c)
-	}
-	return DefaultTagColor
-}
-
-// TruncateRunes 按字符数截断字符串，并去掉尾部分隔符
-func TruncateRunes(s string, max int) string {
-	if max <= 0 {
-		return ""
-	}
-	if utf8.RuneCountInString(s) <= max {
-		return s
-	}
-	runes := []rune(s)
-	return strings.TrimRight(string(runes[:max]), TagSlugSeparator)
-}
-
-func normalizeSortBy(v string) string {
-	switch strings.ToLower(strings.TrimSpace(v)) {
-	case TagSortByName, TagSortByArticleCount, TagSortByCreatedAt:
-		return strings.ToLower(strings.TrimSpace(v))
-	default:
-		return TagSortByCreatedAt
-	}
-}
-
-func shortHash(s string) string {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(s))
-	return strconv.FormatUint(uint64(h.Sum32()), 36)
+	return fmt.Sprintf("%s-%d", base, time.Now().UnixNano()%10000)
 }

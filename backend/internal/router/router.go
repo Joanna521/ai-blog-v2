@@ -1,285 +1,483 @@
-// Package router 负责组装整个服务的 HTTP 路由表。
-//
-// 设计要点：
-//  1. /api/v1/* 下的请求交给 internal/handler，统一返回 JSON；
-//  2. 其余请求交给前端构建产物，未命中静态文件时回退到 index.html（SPA fallback）；
-//  3. 路由集中声明，便于后续按模块拆分与扩展。
-//
-// 依赖 Go 1.22+ ServeMux 的方法匹配与路径通配能力（形如 "GET /api/v1/articles/{id}"）。
 package router
 
 import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
+	"time"
 
 	"backend/internal/handler"
 )
 
-const (
-	// APIPrefix 是所有业务接口的统一前缀。
-	APIPrefix = "/api/v1"
+// ---------------------------------------------------------------------------
+// 路由注册中心
+//
+// 设计要点：
+//  1. 不依赖第三方路由库，使用自研轻量匹配器，支持 "/api/posts/{id}" 形式的路径参数；
+//  2. 默认所有接口都需要登录，只有显式标注 Public() 的路由才允许匿名访问；
+//  3. 鉴权通过后会把用户 ID 写入 request context，业务层用 router.UserID(r) 读取；
+//  4. 路径参数用 router.Param(r, "id") 读取。
+// ---------------------------------------------------------------------------
 
-	// staticDirEnvKey / defaultStaticDir 与 cmd/main.go 中的约定保持一致。
-	staticDirEnvKey  = "STATIC_DIR"
-	defaultStaticDir = "../frontend/dist"
-	indexFileName    = "index.html"
+const (
+	// APIPrefix 是所有后端接口的统一前缀，前端 axios 的 baseURL 应对齐它。
+	APIPrefix = "/api"
+
+	// defaultJWTSecret 仅在环境变量 JWT_SECRET 未设置时兜底使用，生产环境必须注入随机密钥。
+	defaultJWTSecret = "kilnix-ai-blog-v2-dev-secret"
+
+	bearerPrefix      = "Bearer "
+	authorizationHead = "Authorization"
+	tokenCookieName   = "token"
+	tokenQueryName    = "token"
 )
 
-// 健康检查
+// ---------------------------------------------------------------------------
+// 请求上下文：路径参数 / 当前登录用户
+// ---------------------------------------------------------------------------
+
+type contextKey string
+
 const (
-	HealthPath = APIPrefix + "/health"
+	ctxParamsKey contextKey = "router.params"
+	ctxUserIDKey contextKey = "router.user_id"
 )
 
-// 文章
-const (
-	ArticleListPath    = APIPrefix + "/articles"
-	ArticleDetailPath  = APIPrefix + "/articles/{id}"
-	ArticlePublishPath = APIPrefix + "/articles/{id}/publish"
-	ArticleSearchPath  = APIPrefix + "/articles/search"
-)
-
-// 分类
-const (
-	CategoryListPath   = APIPrefix + "/categories"
-	CategoryDetailPath = APIPrefix + "/categories/{id}"
-)
-
-// 标签
-const (
-	TagListPath   = APIPrefix + "/tags"
-	TagDetailPath = APIPrefix + "/tags/{id}"
-)
-
-// 评论
-const (
-	CommentListPath   = APIPrefix + "/articles/{id}/comments"
-	CommentDetailPath = APIPrefix + "/comments/{id}"
-)
-
-// 认证
-const (
-	LoginPath    = APIPrefix + "/auth/login"
-	RegisterPath = APIPrefix + "/auth/register"
-	LogoutPath   = APIPrefix + "/auth/logout"
-	ProfilePath  = APIPrefix + "/auth/profile"
-)
-
-// 用户
-const (
-	UserListPath   = APIPrefix + "/users"
-	UserDetailPath = APIPrefix + "/users/{id}"
-)
-
-// 上传
-const (
-	UploadPath = APIPrefix + "/upload"
-)
-
-// Router 封装 *http.ServeMux 与前端静态资源目录。
-type Router struct {
-	mux       *http.ServeMux
-	staticDir string
+func withParams(ctx context.Context, params map[string]string) context.Context {
+	return context.WithValue(ctx, ctxParamsKey, params)
 }
 
-// New 创建并装配路由表。
-func New() *Router {
-	r := &Router{
-		mux:       http.NewServeMux(),
-		staticDir: resolveStaticDir(),
+// Param 读取路径参数，例如路由 "/api/posts/{id}" 中的 id。
+func Param(r *http.Request, name string) string {
+	params, ok := r.Context().Value(ctxParamsKey).(map[string]string)
+	if !ok {
+		return ""
 	}
-
-	r.registerHealth()
-	r.registerArticle()
-	r.registerCategory()
-	r.registerTag()
-	r.registerComment()
-	r.registerAuth()
-	r.registerUser()
-	r.registerUpload()
-	r.registerAPIFallback()
-	r.registerStatic()
-
-	log.Printf("[router] routes assembled, static dir = %s", r.staticDir)
-	return r
+	return params[name]
 }
 
-// NewHandler 返回可直接交给 http.Server 的 handler。
-func NewHandler() http.Handler {
-	return New()
+// UserID 读取由鉴权中间件写入的当前登录用户 ID，未登录时返回 0。
+func UserID(r *http.Request) int64 {
+	uid, _ := r.Context().Value(ctxUserIDKey).(int64)
+	return uid
 }
 
-// ServeHTTP 实现 http.Handler 接口。
-func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
-	r.mux.ServeHTTP(w, req)
-}
+// ---------------------------------------------------------------------------
+// 中间件与路由选项
+// ---------------------------------------------------------------------------
 
-// Mux 暴露内部 ServeMux，便于单元测试或追加额外中间件。
-func (r *Router) Mux() *http.ServeMux {
-	return r.mux
-}
+// Middleware 是标准中间件签名，方便与第三方中间件互操作。
+type Middleware func(http.Handler) http.Handler
 
-// StaticDir 返回当前使用的静态资源目录（绝对路径）。
-func (r *Router) StaticDir() string {
-	return r.staticDir
-}
+// RouteOption 用于注册路由时附加额外行为。
+type RouteOption func(*route)
 
-// handle 注册一条带方法约束的路由；handler 为 nil 时跳过并打印告警，
-// 避免因为某个模块尚未实现而导致整个服务启动失败。
-func (r *Router) handle(method, pattern string, h http.HandlerFunc) {
-	if h == nil {
-		log.Printf("[router] skip unimplemented handler: %s %s", method, pattern)
-		return
+// Public 把路由标记为公开接口（无需登录即可访问）。
+func Public() RouteOption {
+	return func(rt *route) {
+		rt.public = true
 	}
-	r.mux.HandleFunc(method+" "+pattern, h)
 }
 
-func (r *Router) registerHealth() {
-	r.handle(http.MethodGet, HealthPath, handler.HealthCheck)
-}
-
-func (r *Router) registerArticle() {
-	r.handle(http.MethodGet, ArticleListPath, handler.ArticleList)
-	r.handle(http.MethodPost, ArticleListPath, handler.ArticleCreate)
-	r.handle(http.MethodGet, ArticleSearchPath, handler.ArticleSearch)
-	r.handle(http.MethodGet, ArticleDetailPath, handler.ArticleDetail)
-	r.handle(http.MethodPut, ArticleDetailPath, handler.ArticleUpdate)
-	r.handle(http.MethodDelete, ArticleDetailPath, handler.ArticleDelete)
-	r.handle(http.MethodPost, ArticlePublishPath, handler.ArticlePublish)
-}
-
-func (r *Router) registerCategory() {
-	r.handle(http.MethodGet, CategoryListPath, handler.CategoryList)
-	r.handle(http.MethodPost, CategoryListPath, handler.CategoryCreate)
-	r.handle(http.MethodGet, CategoryDetailPath, handler.CategoryDetail)
-	r.handle(http.MethodPut, CategoryDetailPath, handler.CategoryUpdate)
-	r.handle(http.MethodDelete, CategoryDetailPath, handler.CategoryDelete)
-}
-
-func (r *Router) registerTag() {
-	r.handle(http.MethodGet, TagListPath, handler.TagList)
-	r.handle(http.MethodPost, TagListPath, handler.TagCreate)
-	r.handle(http.MethodGet, TagDetailPath, handler.TagDetail)
-	r.handle(http.MethodDelete, TagDetailPath, handler.TagDelete)
-}
-
-func (r *Router) registerComment() {
-	r.handle(http.MethodGet, CommentListPath, handler.CommentList)
-	r.handle(http.MethodPost, CommentListPath, handler.CommentCreate)
-	r.handle(http.MethodDelete, CommentDetailPath, handler.CommentDelete)
-}
-
-func (r *Router) registerAuth() {
-	r.handle(http.MethodPost, LoginPath, handler.Login)
-	r.handle(http.MethodPost, RegisterPath, handler.Register)
-	r.handle(http.MethodPost, LogoutPath, handler.Logout)
-	r.handle(http.MethodGet, ProfilePath, handler.CurrentUser)
-}
-
-func (r *Router) registerUser() {
-	r.handle(http.MethodGet, UserListPath, handler.UserList)
-	r.handle(http.MethodGet, UserDetailPath, handler.UserDetail)
-	r.handle(http.MethodPut, UserDetailPath, handler.UserUpdate)
-}
-
-func (r *Router) registerUpload() {
-	r.handle(http.MethodPost, UploadPath, handler.UploadImage)
-}
-
-// registerAPIFallback 让未命中的 /api/v1/* 返回 JSON 404，
-// 而不是落到前端 SPA 页面（否则前端会拿到一段 HTML，排查困难）。
-func (r *Router) registerAPIFallback() {
-	r.mux.HandleFunc(APIPrefix+"/", apiNotFound)
-}
-
-func apiNotFound(w http.ResponseWriter, req *http.Request) {
-	writeJSON(w, http.StatusNotFound, map[string]any{
-		"code":    http.StatusNotFound,
-		"message": "接口不存在: " + req.URL.Path,
-		"data":    nil,
+// Recoverer 捕获 panic，避免单个请求异常导致整个进程退出。
+func Recoverer(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				log.Printf("[panic] %s %s: %v", r.Method, r.URL.Path, rec)
+				writeJSONError(w, http.StatusInternalServerError, "服务器内部错误")
+			}
+		}()
+		next.ServeHTTP(w, r)
 	})
 }
 
-// registerStatic 注册前端静态资源与 SPA fallback。
-func (r *Router) registerStatic() {
-	r.mux.HandleFunc("/", r.serveStatic)
+// ---------------------------------------------------------------------------
+// 路由匹配器
+// ---------------------------------------------------------------------------
+
+type segment struct {
+	literal string
+	name    string // 非空表示这是一个 {param} 占位符
 }
 
-func (r *Router) serveStatic(w http.ResponseWriter, req *http.Request) {
-	if r.staticDir == "" {
-		http.NotFound(w, req)
-		return
-	}
-
-	root := filepath.Clean(r.staticDir)
-	upath := req.URL.Path
-	if upath == "" || upath == "/" {
-		upath = "/" + indexFileName
-	}
-
-	target := filepath.Join(root, filepath.Clean(upath))
-
-	// 防目录穿越
-	if target != root && !strings.HasPrefix(target, root+string(os.PathSeparator)) {
-		http.NotFound(w, req)
-		return
-	}
-
-	if st, err := os.Stat(target); err == nil && !st.IsDir() {
-		serveStaticFile(w, req, target, st)
-		return
-	}
-
-	// SPA fallback：前端路由（如 /posts/1）由 index.html 接管
-	index := filepath.Join(root, indexFileName)
-	if st, err := os.Stat(index); err == nil && !st.IsDir() {
-		w.Header().Set("Cache-Control", "no-cache")
-		http.ServeFile(w, req, index)
-		return
-	}
-
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.WriteHeader(http.StatusNotFound)
-	_, _ = w.Write([]byte("frontend dist not found, please build frontend first"))
+type route struct {
+	method   string
+	segments []segment
+	handler  http.Handler
+	public   bool
 }
 
-func serveStaticFile(w http.ResponseWriter, req *http.Request, path string, st os.FileInfo) {
-	ext := strings.ToLower(filepath.Ext(path))
-	switch ext {
-	case ".html":
-		w.Header().Set("Cache-Control", "no-cache")
-	case ".js", ".css", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".woff", ".woff2", ".ttf":
-		w.Header().Set("Cache-Control", "public, max-age=604800")
-	}
-	http.ServeFile(w, req, path)
+// Router 实现 http.Handler，负责路由匹配、鉴权与中间件编排。
+type Router struct {
+	routes           []*route
+	middlewares      []Middleware
+	notFound         http.HandlerFunc
+	methodNotAllowed http.HandlerFunc
 }
 
-// writeJSON 输出统一的 JSON 响应体。
-func writeJSON(w http.ResponseWriter, status int, payload any) {
+// New 创建一个空路由器。
+func New() *Router {
+	return &Router{
+		notFound: func(w http.ResponseWriter, r *http.Request) {
+			writeJSONError(w, http.StatusNotFound, "接口不存在: "+r.URL.Path)
+		},
+		methodNotAllowed: func(w http.ResponseWriter, r *http.Request) {
+			writeJSONError(w, http.StatusMethodNotAllowed, "请求方法不被允许: "+r.Method)
+		},
+	}
+}
+
+// Use 追加全局中间件，按注册顺序由外到内执行。
+func (mx *Router) Use(mw ...Middleware) *Router {
+	mx.middlewares = append(mx.middlewares, mw...)
+	return mx
+}
+
+// Add 注册一条路由，pattern 支持 {name} 形式的路径参数。
+func (mx *Router) Add(method, pattern string, h http.HandlerFunc, opts ...RouteOption) *Router {
+	if h == nil {
+		panic("router: handler 不能为 nil (" + method + " " + pattern + ")")
+	}
+	rt := &route{
+		method:   strings.ToUpper(method),
+		segments: compilePattern(pattern),
+		handler:  h,
+	}
+	for _, opt := range opts {
+		opt(rt)
+	}
+	mx.routes = append(mx.routes, rt)
+	return mx
+}
+
+// GET 注册 GET 路由。
+func (mx *Router) GET(pattern string, h http.HandlerFunc, opts ...RouteOption) *Router {
+	return mx.Add(http.MethodGet, pattern, h, opts...)
+}
+
+// POST 注册 POST 路由。
+func (mx *Router) POST(pattern string, h http.HandlerFunc, opts ...RouteOption) *Router {
+	return mx.Add(http.MethodPost, pattern, h, opts...)
+}
+
+// PUT 注册 PUT 路由。
+func (mx *Router) PUT(pattern string, h http.HandlerFunc, opts ...RouteOption) *Router {
+	return mx.Add(http.MethodPut, pattern, h, opts...)
+}
+
+// PATCH 注册 PATCH 路由。
+func (mx *Router) PATCH(pattern string, h http.HandlerFunc, opts ...RouteOption) *Router {
+	return mx.Add(http.MethodPatch, pattern, h, opts...)
+}
+
+// DELETE 注册 DELETE 路由。
+func (mx *Router) DELETE(pattern string, h http.HandlerFunc, opts ...RouteOption) *Router {
+	return mx.Add(http.MethodDelete, pattern, h, opts...)
+}
+
+// ServeHTTP 实现 http.Handler。
+func (mx *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	path := splitPath(r.URL.Path)
+	method := strings.ToUpper(r.Method)
+
+	var pathMatched bool
+	for _, rt := range mx.routes {
+		params, ok := rt.match(path)
+		if !ok {
+			continue
+		}
+		pathMatched = true
+
+		// HEAD 请求复用 GET 路由。
+		if rt.method != method && !(method == http.MethodHead && rt.method == http.MethodGet) {
+			continue
+		}
+
+		ctx := withParams(r.Context(), params)
+		mx.chain(rt).ServeHTTP(w, r.WithContext(ctx))
+		return
+	}
+
+	if pathMatched {
+		mx.methodNotAllowed(w, r)
+		return
+	}
+	mx.notFound(w, r)
+}
+
+// chain 组装单条路由的最终处理链：全局中间件 -> 鉴权 -> handler。
+func (mx *Router) chain(rt *route) http.Handler {
+	var h http.Handler = rt.handler
+	if !rt.public {
+		h = requireAuth(h)
+	}
+	for i := len(mx.middlewares) - 1; i >= 0; i-- {
+		h = mx.middlewares[i](h)
+	}
+	return h
+}
+
+func (rt *route) match(path []string) (map[string]string, bool) {
+	if len(path) != len(rt.segments) {
+		return nil, false
+	}
+	params := make(map[string]string, len(rt.segments))
+	for i, seg := range rt.segments {
+		got := path[i]
+		if seg.name != "" {
+			if got == "" {
+				return nil, false
+			}
+			params[seg.name] = got
+			continue
+		}
+		if seg.literal != got {
+			return nil, false
+		}
+	}
+	return params, true
+}
+
+func compilePattern(pattern string) []segment {
+	raw := splitPath(pattern)
+	segs := make([]segment, 0, len(raw))
+	for _, s := range raw {
+		if len(s) > 2 && strings.HasPrefix(s, "{") && strings.HasSuffix(s, "}") {
+			segs = append(segs, segment{name: s[1 : len(s)-1]})
+			continue
+		}
+		segs = append(segs, segment{literal: s})
+	}
+	return segs
+}
+
+func splitPath(p string) []string {
+	p = strings.Trim(p, "/")
+	if p == "" {
+		return nil
+	}
+	return strings.Split(p, "/")
+}
+
+// ---------------------------------------------------------------------------
+// 鉴权（HS256 JWT，零依赖实现）
+// ---------------------------------------------------------------------------
+
+func requireAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token := extractToken(r)
+		if token == "" {
+			writeJSONError(w, http.StatusUnauthorized, "未登录或访问令牌缺失")
+			return
+		}
+		uid, err := verifyToken(token)
+		if err != nil {
+			writeJSONError(w, http.StatusUnauthorized, "登录状态无效: "+err.Error())
+			return
+		}
+		ctx := context.WithValue(r.Context(), ctxUserIDKey, uid)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func extractToken(r *http.Request) string {
+	if h := r.Header.Get(authorizationHead); h != "" {
+		if strings.HasPrefix(h, bearerPrefix) {
+			return strings.TrimSpace(h[len(bearerPrefix):])
+		}
+		return strings.TrimSpace(h)
+	}
+	if q := r.URL.Query().Get(tokenQueryName); q != "" {
+		return strings.TrimSpace(q)
+	}
+	if c, err := r.Cookie(tokenCookieName); err == nil && c.Value != "" {
+		return strings.TrimSpace(c.Value)
+	}
+	return ""
+}
+
+func jwtSecret() []byte {
+	if s := os.Getenv("JWT_SECRET"); s != "" {
+		return []byte(s)
+	}
+	return []byte(defaultJWTSecret)
+}
+
+// verifyToken 校验 HS256 签名的 JWT 并返回其中的用户 ID。
+func verifyToken(raw string) (int64, error) {
+	parts := strings.Split(raw, ".")
+	if len(parts) != 3 {
+		return 0, errors.New("令牌格式错误")
+	}
+
+	signing := parts[0] + "." + parts[1]
+	mac := hmac.New(sha256.New, jwtSecret())
+	mac.Write([]byte(signing))
+
+	sig, err := base64URLDecode(parts[2])
+	if err != nil {
+		return 0, errors.New("令牌签名编码错误")
+	}
+	if !hmac.Equal(mac.Sum(nil), sig) {
+		return 0, errors.New("令牌签名校验失败")
+	}
+
+	payload, err := base64URLDecode(parts[1])
+	if err != nil {
+		return 0, errors.New("令牌载荷编码错误")
+	}
+
+	var claims struct {
+		UserID int64 `json:"user_id"`
+		ID     int64 `json:"id"`
+		Sub    int64 `json:"sub"`
+		Exp    int64 `json:"exp"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return 0, errors.New("令牌载荷解析失败")
+	}
+
+	uid := claims.UserID
+	if uid == 0 {
+		uid = claims.ID
+	}
+	if uid == 0 {
+		uid = claims.Sub
+	}
+	if uid == 0 {
+		return 0, errors.New("令牌缺少用户标识")
+	}
+	if claims.Exp > 0 && time.Now().Unix() > claims.Exp {
+		return 0, errors.New("令牌已过期，请重新登录")
+	}
+	return uid, nil
+}
+
+func base64URLDecode(s string) ([]byte, error) {
+	if b, err := base64.URLEncoding.DecodeString(s); err == nil {
+		return b, nil
+	}
+	return base64.RawURLEncoding.DecodeString(s)
+}
+
+// ---------------------------------------------------------------------------
+// 响应辅助
+// ---------------------------------------------------------------------------
+
+func writeJSONError(w http.ResponseWriter, status int, message string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
-	if err := json.NewEncoder(w).Encode(payload); err != nil {
-		log.Printf("[router] write json response failed: %v", err)
+	body, err := json.Marshal(map[string]interface{}{
+		"code":    status,
+		"message": message,
+	})
+	if err != nil {
+		return
 	}
+	_, _ = w.Write(body)
 }
 
-// WriteJSON 导出给需要在 router 层直接写响应的场景复用。
-func WriteJSON(w http.ResponseWriter, status int, payload any) {
-	writeJSON(w, status, payload)
+// healthHandler 提供自检接口，不依赖任何业务包。
+func healthHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	body, _ := json.Marshal(map[string]interface{}{
+		"status": "ok",
+		"time":   time.Now().Format(time.RFC3339),
+	})
+	_, _ = w.Write(body)
 }
 
-// resolveStaticDir 读取 STATIC_DIR 环境变量，缺省使用 ../frontend/dist，
-// 并尽量转换为绝对路径，避免工作目录变化导致静态资源 404。
-func resolveStaticDir() string {
-	dir := strings.TrimSpace(os.Getenv(staticDirEnvKey))
-	if dir == "" {
-		dir = defaultStaticDir
-	}
-	if abs, err := filepath.Abs(dir); err == nil {
-		return abs
-	}
-	return dir
+// ---------------------------------------------------------------------------
+// 路由表
+// ---------------------------------------------------------------------------
+
+// NewRouter 组装 ai-blog-v2 的全部 HTTP 路由。
+// main.go 只需 http.ListenAndServe(":8080", router.NewRouter())，
+// 跨域与访问日志中间件可在 main 中再包一层。
+func NewRouter() http.Handler {
+	mx := New()
+	mx.Use(Recoverer)
+
+	registerSystemRoutes(mx)
+	registerAuthRoutes(mx)
+	registerPostRoutes(mx)
+	registerTagRoutes(mx)
+	registerCategoryRoutes(mx)
+	registerCommentRoutes(mx)
+	registerUserRoutes(mx)
+	registerUploadRoutes(mx)
+
+	return mx
+}
+
+// registerSystemRoutes 注册健康检查与脚手架自检接口（公开）。
+func registerSystemRoutes(mx *Router) {
+	mx.GET("/api/health", healthHandler, Public())
+	mx.GET("/api/hello", handler.HelloHandler, Public())
+}
+
+// registerAuthRoutes 注册认证相关接口。
+func registerAuthRoutes(mx *Router) {
+	mx.POST("/api/auth/register", handler.RegisterHandler, Public())
+	mx.POST("/api/auth/login", handler.LoginHandler, Public())
+	mx.GET("/api/auth/me", handler.CurrentUserHandler)
+	mx.POST("/api/auth/logout", handler.LogoutHandler)
+}
+
+// registerPostRoutes 注册文章（Markdown 正文）相关接口。
+func registerPostRoutes(mx *Router) {
+	// 公开读取
+	mx.GET("/api/posts", handler.PostListHandler, Public())
+	mx.GET("/api/posts/{id}", handler.PostDetailHandler, Public())
+
+	// 需要登录的写操作
+	mx.POST("/api/posts", handler.PostCreateHandler)
+	mx.PUT("/api/posts/{id}", handler.PostUpdateHandler)
+	mx.PATCH("/api/posts/{id}", handler.PostUpdateHandler)
+	mx.DELETE("/api/posts/{id}", handler.PostDeleteHandler)
+	mx.POST("/api/posts/{id}/publish", handler.PostPublishHandler)
+}
+
+// registerTagRoutes 注册标签相关接口。
+func registerTagRoutes(mx *Router) {
+	mx.GET("/api/tags", handler.TagListHandler, Public())
+	mx.POST("/api/tags", handler.TagCreateHandler)
+	mx.DELETE("/api/tags/{id}", handler.TagDeleteHandler)
+}
+
+// registerCategoryRoutes 注册分类相关接口。
+func registerCategoryRoutes(mx *Router) {
+	mx.GET("/api/categories", handler.CategoryListHandler, Public())
+	mx.POST("/api/categories", handler.CategoryCreateHandler)
+	mx.DELETE("/api/categories/{id}", handler.CategoryDeleteHandler)
+}
+
+// registerCommentRoutes 注册评论相关接口。
+func registerCommentRoutes(mx *Router) {
+	mx.GET("/api/comments", handler.CommentListHandler, Public())
+	mx.GET("/api/posts/{id}/comments", handler.CommentListHandler, Public())
+
+	mx.POST("/api/comments", handler.CommentCreateHandler)
+	mx.PUT("/api/comments/{id}", handler.CommentUpdateHandler)
+	mx.DELETE("/api/comments/{id}", handler.CommentDeleteHandler)
+}
+
+// registerUserRoutes 注册用户个人中心接口。
+func registerUserRoutes(mx *Router) {
+	mx.GET("/api/users/me/posts", handler.MyPostsHandler)
+	mx.PUT("/api/users/me", handler.UpdateProfileHandler)
+}
+
+// registerUploadRoutes 注册 Markdown 配图上传接口。
+func registerUploadRoutes(mx *Router) {
+	mx.POST("/api/uploads/images", handler.UploadImageHandler)
 }

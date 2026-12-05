@@ -1,21 +1,40 @@
 package service
 
 import (
-	"context"
 	"errors"
 	"fmt"
+	"html"
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 )
 
-// ---------------------------------------------------------------------------
-// 领域模型
-// ---------------------------------------------------------------------------
+// ============================================================================
+// ai-blog-v2 —— 文章 / 标签 / 评论 服务层
+//
+// 说明：本文件自带一套内存版 PostRepository，可独立编译、独立运行。
+//      后续接入 SQLite / GORM 时，只要在 dao 层实现 PostRepository 接口，
+//      然后调用 NewPostServiceWithRepo(dao.NewPostRepository()) 即可无缝替换，
+//      handler 层代码无需任何改动。
+// ============================================================================
 
-// PostStatus 文章发布状态。
+// ------------------------------- 错误定义 -------------------------------
+
+var (
+	ErrInvalidPost     = errors.New("invalid post data")
+	ErrInvalidComment  = errors.New("invalid comment data")
+	ErrPostNotFound    = errors.New("post not found")
+	ErrCommentNotFound = errors.New("comment not found")
+	ErrTagNotFound     = errors.New("tag not found")
+	ErrUnauthorized    = errors.New("unauthorized")
+)
+
+// ------------------------------- 领域模型 -------------------------------
+
+// PostStatus 文章状态：draft 草稿 / published 已发布
 type PostStatus string
 
 const (
@@ -23,914 +42,944 @@ const (
 	PostStatusPublished PostStatus = "published"
 )
 
-// 列表排序方式。
-const (
-	SortLatest = "latest"
-	SortOldest = "oldest"
-	SortViews  = "views"
-)
-
-// 业务常量。
-const (
-	defaultPageSize  = 10
-	maxPageSize      = 50
-	defaultTrending  = 10
-	maxTitleLength   = 200
-	maxContentLength = 200000
-	maxCommentLength = 2000
-	excerptLength    = 160
-	wordsPerMinute   = 300
-)
-
-// Tag 标签。
+// Tag 标签
 type Tag struct {
 	ID    int64  `json:"id"`
 	Name  string `json:"name"`
 	Slug  string `json:"slug"`
-	Count int64  `json:"count,omitempty"`
+	Count int    `json:"count"`
 }
 
-// Post 文章实体。
-type Post struct {
-	ID             int64      `json:"id"`
-	Title          string     `json:"title"`
-	Slug           string     `json:"slug"`
-	Summary        string     `json:"summary"`
-	Content        string     `json:"content"`
-	ContentHTML    string     `json:"content_html,omitempty"`
-	Excerpt        string     `json:"excerpt,omitempty"`
-	AuthorID       int64      `json:"author_id"`
-	AuthorName     string     `json:"author_name,omitempty"`
-	Category       string     `json:"category,omitempty"`
-	Tags           []Tag      `json:"tags,omitempty"`
-	Status         PostStatus `json:"status"`
-	ViewCount      int64      `json:"view_count"`
-	CommentCount   int64      `json:"comment_count"`
-	ReadingMinutes int        `json:"reading_minutes"`
-	PublishedAt    *time.Time `json:"published_at,omitempty"`
-	CreatedAt      time.Time  `json:"created_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
-}
-
-// Comment 评论实体（支持一级回复嵌套）。
+// Comment 文章评论
 type Comment struct {
-	ID         int64     `json:"id"`
-	PostID     int64     `json:"post_id"`
-	AuthorID   int64     `json:"author_id"`
-	AuthorName string    `json:"author_name"`
-	Content    string    `json:"content"`
-	ParentID   int64     `json:"parent_id"`
-	CreatedAt  time.Time `json:"created_at"`
-	Children   []Comment `json:"children,omitempty"`
+	ID        int64     `json:"id"`
+	PostID    int64     `json:"post_id"`
+	Author    string    `json:"author"`
+	Content   string    `json:"content"`
+	ParentID  int64     `json:"parent_id"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
-// PostQuery 文章列表查询条件。
+// Post 文章
+type Post struct {
+	ID          int64      `json:"id"`
+	Title       string     `json:"title"`
+	Slug        string     `json:"slug"`
+	Summary     string     `json:"summary"`
+	Content     string     `json:"content"`
+	HTML        string     `json:"html,omitempty"`
+	Author      string     `json:"author"`
+	Status      PostStatus `json:"status"`
+	Tags        []string   `json:"tags"`
+	ViewCount   int64      `json:"view_count"`
+	CreatedAt   time.Time  `json:"created_at"`
+	UpdatedAt   time.Time  `json:"updated_at"`
+	PublishedAt *time.Time `json:"published_at,omitempty"`
+}
+
+// PostInput 新建 / 更新文章的入参
+type PostInput struct {
+	Title   string   `json:"title"`
+	Slug    string   `json:"slug"`
+	Summary string   `json:"summary"`
+	Content string   `json:"content"`
+	Author  string   `json:"author"`
+	Tags    []string `json:"tags"`
+	Status  string   `json:"status"`
+}
+
+// PostQuery 文章列表查询条件
 type PostQuery struct {
-	Page     int        `json:"page"`
-	PageSize int        `json:"page_size"`
-	Keyword  string     `json:"keyword"`
-	Tag      string     `json:"tag"`
-	Category string     `json:"category"`
-	AuthorID int64      `json:"author_id"`
-	Status   PostStatus `json:"status"`
-	Sort     string     `json:"sort"`
+	Page     int    `json:"page"`
+	PageSize int    `json:"page_size"`
+	Status   string `json:"status"` // 空 = 只查已发布
+	Tag      string `json:"tag"`
+	Author   string `json:"author"`
+	Keyword  string `json:"keyword"`
+	Sort     string `json:"sort"` // latest(默认) / popular
 }
 
-// Normalize 修正非法分页与排序参数。
-func (q *PostQuery) Normalize() {
+// PageResult 通用分页结果
+type PageResult struct {
+	Total    int64       `json:"total"`
+	Page     int         `json:"page"`
+	PageSize int         `json:"page_size"`
+	Items    interface{} `json:"items"`
+}
+
+// ---------------------------- 数据访问接口 ----------------------------
+
+// PostRepository 数据访问接口，后续由 dao 层（SQLite / GORM）实现
+type PostRepository interface {
+	NextID() int64
+	ListPosts(q PostQuery) ([]Post, int64, error)
+	FindPost(id int64) (*Post, error)
+	FindPostBySlug(slug string) (*Post, error)
+	ExistsSlug(slug string, excludeID int64) bool
+	SavePost(p *Post) error
+	DeletePost(id int64) error
+	ListTags() ([]Tag, error)
+	SaveTag(t *Tag) error
+	ListComments(postID int64) ([]Comment, error)
+	SaveComment(c *Comment) error
+	DeleteComment(id int64) error
+}
+
+// --------------------------- 内存版仓储实现 ---------------------------
+
+type memoryPostRepository struct {
+	mu       sync.RWMutex
+	posts    map[int64]*Post
+	comments map[int64]*Comment
+	tags     map[int64]*Tag
+	seq      int64
+}
+
+// NewMemoryPostRepository 创建内存版仓储（开发 / 演示 / 单元测试用）
+func NewMemoryPostRepository() PostRepository {
+	return &memoryPostRepository{
+		posts:    make(map[int64]*Post),
+		comments: make(map[int64]*Comment),
+		tags:     make(map[int64]*Tag),
+	}
+}
+
+func (r *memoryPostRepository) NextID() int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.seq++
+	return r.seq
+}
+
+func (r *memoryPostRepository) nextIDLocked() int64 {
+	r.seq++
+	return r.seq
+}
+
+func clonePost(p *Post) *Post {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	cp.Tags = append([]string(nil), p.Tags...)
+	if p.PublishedAt != nil {
+		t := *p.PublishedAt
+		cp.PublishedAt = &t
+	}
+	return &cp
+}
+
+func (r *memoryPostRepository) SavePost(p *Post) error {
+	if p == nil {
+		return ErrInvalidPost
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if p.ID <= 0 {
+		p.ID = r.nextIDLocked()
+	}
+	if p.CreatedAt.IsZero() {
+		p.CreatedAt = time.Now()
+	}
+	if p.Status == "" {
+		p.Status = PostStatusDraft
+	}
+	r.posts[p.ID] = clonePost(p)
+	return nil
+}
+
+func (r *memoryPostRepository) FindPost(id int64) (*Post, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	p, ok := r.posts[id]
+	if !ok {
+		return nil, nil
+	}
+	return clonePost(p), nil
+}
+
+func (r *memoryPostRepository) FindPostBySlug(slug string) (*Post, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, p := range r.posts {
+		if p.Slug == slug {
+			return clonePost(p), nil
+		}
+	}
+	return nil, nil
+}
+
+func (r *memoryPostRepository) ExistsSlug(slug string, excludeID int64) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, p := range r.posts {
+		if p.Slug == slug && p.ID != excludeID {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *memoryPostRepository) DeletePost(id int64) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.posts[id]; !ok {
+		return ErrPostNotFound
+	}
+	delete(r.posts, id)
+	return nil
+}
+
+func (r *memoryPostRepository) ListPosts(q PostQuery) ([]Post, int64, error) {
+	r.mu.RLock()
+	items := make([]Post, 0, len(r.posts))
+	for _, p := range r.posts {
+		items = append(items, *clonePost(p))
+	}
+	r.mu.RUnlock()
+
+	status := PostStatus(q.Status)
+	if status == "" {
+		status = PostStatusPublished
+	}
+	keyword := strings.ToLower(strings.TrimSpace(q.Keyword))
+	tag := strings.TrimSpace(q.Tag)
+	author := strings.TrimSpace(q.Author)
+
+	filtered := make([]Post, 0, len(items))
+	for _, p := range items {
+		if p.Status != status {
+			continue
+		}
+		if author != "" && p.Author != author {
+			continue
+		}
+		if tag != "" && !hasTag(p.Tags, tag) {
+			continue
+		}
+		if keyword != "" &&
+			!strings.Contains(strings.ToLower(p.Title), keyword) &&
+			!strings.Contains(strings.ToLower(p.Content), keyword) {
+			continue
+		}
+		filtered = append(filtered, p)
+	}
+
+	sort.Slice(filtered, func(i, j int) bool {
+		if q.Sort == "popular" && filtered[i].ViewCount != filtered[j].ViewCount {
+			return filtered[i].ViewCount > filtered[j].ViewCount
+		}
+		return postTime(filtered[i]).After(postTime(filtered[j]))
+	})
+
+	total := int64(len(filtered))
+	page := q.Page
+	if page <= 0 {
+		page = 1
+	}
+	size := q.PageSize
+	if size <= 0 {
+		size = 10
+	}
+	start := (page - 1) * size
+	if start >= len(filtered) {
+		return []Post{}, total, nil
+	}
+	end := start + size
+	if end > len(filtered) {
+		end = len(filtered)
+	}
+	return filtered[start:end], total, nil
+}
+
+func postTime(p Post) time.Time {
+	if p.PublishedAt != nil {
+		return *p.PublishedAt
+	}
+	return p.CreatedAt
+}
+
+func hasTag(tags []string, tag string) bool {
+	for _, t := range tags {
+		if t == tag {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *memoryPostRepository) ListTags() ([]Tag, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	counts := make(map[string]int)
+	for _, p := range r.posts {
+		if p.Status != PostStatusPublished {
+			continue
+		}
+		for _, t := range p.Tags {
+			counts[t]++
+		}
+	}
+
+	out := make([]Tag, 0, len(r.tags)+len(counts))
+	seen := make(map[string]bool)
+	for _, t := range r.tags {
+		out = append(out, Tag{ID: t.ID, Name: t.Name, Slug: t.Slug, Count: counts[t.Slug]})
+		seen[t.Slug] = true
+	}
+	for slug, c := range counts {
+		if seen[slug] {
+			continue
+		}
+		out = append(out, Tag{ID: 0, Name: slug, Slug: slug, Count: c})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		return out[i].Slug < out[j].Slug
+	})
+	return out, nil
+}
+
+func (r *memoryPostRepository) SaveTag(t *Tag) error {
+	if t == nil || strings.TrimSpace(t.Slug) == "" {
+		return ErrTagNotFound
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	slug := Slugify(t.Slug)
+	if slug == "" {
+		return ErrTagNotFound
+	}
+	for _, exist := range r.tags {
+		if exist.Slug == slug {
+			if strings.TrimSpace(t.Name) != "" {
+				exist.Name = strings.TrimSpace(t.Name)
+			}
+			return nil
+		}
+	}
+	r.seq++
+	name := strings.TrimSpace(t.Name)
+	if name == "" {
+		name = slug
+	}
+	r.tags[r.seq] = &Tag{ID: r.seq, Name: name, Slug: slug}
+	return nil
+}
+
+func (r *memoryPostRepository) ListComments(postID int64) ([]Comment, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	out := make([]Comment, 0)
+	for _, c := range r.comments {
+		if c.PostID == postID {
+			out = append(out, *c)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].CreatedAt.Before(out[j].CreatedAt)
+	})
+	return out, nil
+}
+
+func (r *memoryPostRepository) SaveComment(c *Comment) error {
+	if c == nil {
+		return ErrInvalidComment
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if c.ID <= 0 {
+		c.ID = r.nextIDLocked()
+	}
+	if c.CreatedAt.IsZero() {
+		c.CreatedAt = time.Now()
+	}
+	cp := *c
+	r.comments[c.ID] = &cp
+	return nil
+}
+
+func (r *memoryPostRepository) DeleteComment(id int64) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.comments[id]; !ok {
+		return ErrCommentNotFound
+	}
+	delete(r.comments, id)
+	return nil
+}
+
+// ------------------------------ 文章服务 ------------------------------
+
+// PostService 文章业务逻辑
+type PostService struct {
+	repo PostRepository
+}
+
+// NewPostService 使用默认内存仓储创建服务
+func NewPostService() *PostService {
+	return NewPostServiceWithRepo(NewMemoryPostRepository())
+}
+
+// NewPostServiceWithRepo 使用指定仓储创建服务（生产环境注入 dao 实现）
+func NewPostServiceWithRepo(repo PostRepository) *PostService {
+	if repo == nil {
+		repo = NewMemoryPostRepository()
+	}
+	return &PostService{repo: repo}
+}
+
+var (
+	postServiceOnce sync.Once
+	postServiceInst *PostService
+)
+
+// PostServiceInstance 全局单例，供 handler 层直接调用
+func PostServiceInstance() *PostService {
+	postServiceOnce.Do(func() {
+		postServiceInst = NewPostService()
+	})
+	return postServiceInst
+}
+
+// ListPosts 分页查询文章（列表不返回正文，减少传输体积）
+func (s *PostService) ListPosts(q PostQuery) (*PageResult, error) {
 	if q.Page <= 0 {
 		q.Page = 1
 	}
 	if q.PageSize <= 0 {
-		q.PageSize = defaultPageSize
+		q.PageSize = 10
 	}
-	if q.PageSize > maxPageSize {
-		q.PageSize = maxPageSize
+	if q.PageSize > 100 {
+		q.PageSize = 100
 	}
-	q.Keyword = strings.TrimSpace(q.Keyword)
-	q.Tag = strings.TrimSpace(q.Tag)
-	q.Category = strings.TrimSpace(q.Category)
-	if q.Status != PostStatusDraft && q.Status != PostStatusPublished {
-		q.Status = PostStatusPublished
-	}
-	switch q.Sort {
-	case SortLatest, SortOldest, SortViews:
-	default:
-		q.Sort = SortLatest
-	}
-}
 
-// Offset 返回 SQL offset。
-func (q PostQuery) Offset() int {
-	return (q.Page - 1) * q.PageSize
-}
-
-// PostInput 创建 / 更新文章入参。
-type PostInput struct {
-	ID         int64      `json:"id"`
-	Title      string     `json:"title"`
-	Slug       string     `json:"slug"`
-	Summary    string     `json:"summary"`
-	Content    string     `json:"content"`
-	Category   string     `json:"category"`
-	Tags       []string   `json:"tags"`
-	Status     PostStatus `json:"status"`
-	AuthorID   int64      `json:"author_id"`
-	AuthorName string     `json:"author_name"`
-}
-
-// CommentInput 发表评论入参。
-type CommentInput struct {
-	PostID     int64  `json:"post_id"`
-	AuthorID   int64  `json:"author_id"`
-	AuthorName string `json:"author_name"`
-	Content    string `json:"content"`
-	ParentID   int64  `json:"parent_id"`
-}
-
-// PageResult 通用分页结果。
-type PageResult struct {
-	List     interface{} `json:"list"`
-	Total    int64       `json:"total"`
-	Page     int         `json:"page"`
-	PageSize int         `json:"page_size"`
-	Pages    int         `json:"pages"`
-}
-
-// PostStore 持久化抽象，由 dao 层实现（GORM / SQLite）。
-type PostStore interface {
-	CreatePost(ctx context.Context, post *Post) error
-	UpdatePost(ctx context.Context, post *Post) error
-	DeletePost(ctx context.Context, id int64) error
-	FindPostByID(ctx context.Context, id int64) (*Post, error)
-	FindPostBySlug(ctx context.Context, slug string) (*Post, error)
-	QueryPosts(ctx context.Context, q PostQuery) ([]Post, int64, error)
-	IncreaseViewCount(ctx context.Context, id int64) error
-	AttachTags(ctx context.Context, postID int64, tags []Tag) error
-	ListTags(ctx context.Context) ([]Tag, error)
-	ListCategories(ctx context.Context) ([]string, error)
-	CreateComment(ctx context.Context, c *Comment) error
-	FindCommentByID(ctx context.Context, id int64) (*Comment, error)
-	DeleteComment(ctx context.Context, id int64) error
-	ListComments(ctx context.Context, postID int64) ([]Comment, error)
-}
-
-// ---------------------------------------------------------------------------
-// 错误定义
-// ---------------------------------------------------------------------------
-
-var (
-	ErrPostNotFound    = errors.New("post not found")
-	ErrCommentNotFound = errors.New("comment not found")
-	ErrInvalidInput    = errors.New("invalid input")
-	ErrForbidden       = errors.New("forbidden")
-)
-
-// IsNotFound 判断是否为“不存在”类错误。
-func IsNotFound(err error) bool {
-	return errors.Is(err, ErrPostNotFound) || errors.Is(err, ErrCommentNotFound)
-}
-
-// IsInvalidInput 判断是否为参数错误。
-func IsInvalidInput(err error) bool {
-	return errors.Is(err, ErrInvalidInput)
-}
-
-// IsForbidden 判断是否为权限错误。
-func IsForbidden(err error) bool {
-	return errors.Is(err, ErrForbidden)
-}
-
-// ---------------------------------------------------------------------------
-// Service
-// ---------------------------------------------------------------------------
-
-// PostService 文章 / 标签 / 评论业务逻辑。
-type PostService struct {
-	store PostStore
-}
-
-// NewPostService 创建文章服务。
-func NewPostService(store PostStore) *PostService {
-	return &PostService{store: store}
-}
-
-// ListPosts 分页查询文章列表。
-func (s *PostService) ListPosts(ctx context.Context, q PostQuery) (*PageResult, error) {
-	q.Normalize()
-
-	posts, total, err := s.store.QueryPosts(ctx, q)
+	items, total, err := s.repo.ListPosts(q)
 	if err != nil {
 		return nil, err
 	}
-	for i := range posts {
-		s.decorate(&posts[i])
+	list := make([]Post, 0, len(items))
+	for _, p := range items {
+		p.Content = ""
+		p.HTML = ""
+		list = append(list, p)
 	}
-	return newPageResult(posts, total, q.Page, q.PageSize), nil
+	return &PageResult{Total: total, Page: q.Page, PageSize: q.PageSize, Items: list}, nil
 }
 
-// TrendingPosts 热门文章（按浏览量倒序）。
-func (s *PostService) TrendingPosts(ctx context.Context, limit int) ([]Post, error) {
-	if limit <= 0 || limit > maxPageSize {
-		limit = defaultTrending
-	}
-	q := PostQuery{Page: 1, PageSize: limit, Status: PostStatusPublished, Sort: SortViews}
-	posts, _, err := s.store.QueryPosts(ctx, q)
-	if err != nil {
-		return nil, err
-	}
-	for i := range posts {
-		s.decorate(&posts[i])
-	}
-	return posts, nil
-}
-
-// GetPostByID 按主键获取文章详情。
-func (s *PostService) GetPostByID(ctx context.Context, id int64) (*Post, error) {
+// GetPost 按 ID 获取文章详情，countView 为 true 时累加阅读量
+func (s *PostService) GetPost(id int64, countView bool) (*Post, error) {
 	if id <= 0 {
-		return nil, fmt.Errorf("%w: id must be positive", ErrInvalidInput)
+		return nil, ErrInvalidPost
 	}
-	post, err := s.store.FindPostByID(ctx, id)
+	p, err := s.repo.FindPost(id)
 	if err != nil {
 		return nil, err
 	}
-	if post == nil {
+	if p == nil {
 		return nil, ErrPostNotFound
 	}
-	s.decorate(post)
-	return post, nil
-}
-
-// GetPostBySlug 按 slug 获取文章详情，withView 为 true 时累加浏览量。
-func (s *PostService) GetPostBySlug(ctx context.Context, slug string, withView bool) (*Post, error) {
-	slug = strings.TrimSpace(slug)
-	if slug == "" {
-		return nil, fmt.Errorf("%w: slug is required", ErrInvalidInput)
-	}
-	post, err := s.store.FindPostBySlug(ctx, slug)
-	if err != nil {
-		return nil, err
-	}
-	if post == nil {
-		return nil, ErrPostNotFound
-	}
-	if withView {
-		if err := s.store.IncreaseViewCount(ctx, post.ID); err == nil {
-			post.ViewCount++
+	if countView && p.Status == PostStatusPublished {
+		p.ViewCount++
+		if err := s.repo.SavePost(p); err != nil {
+			return nil, err
 		}
 	}
-	s.decorate(post)
-	return post, nil
+	p.HTML = RenderMarkdown(p.Content)
+	return p, nil
 }
 
-// CreatePost 创建文章（Markdown 自动渲染为 HTML）。
-func (s *PostService) CreatePost(ctx context.Context, in PostInput) (*Post, error) {
-	title, content, err := validatePostInput(in)
-	if err != nil {
-		return nil, err
-	}
-	if in.AuthorID <= 0 {
-		return nil, fmt.Errorf("%w: author is required", ErrInvalidInput)
-	}
-
-	now := time.Now().UTC()
-	status := normalizeStatus(in.Status)
-
-	post := &Post{
-		Title:        title,
-		Summary:      strings.TrimSpace(in.Summary),
-		Content:      content,
-		AuthorID:     in.AuthorID,
-		AuthorName:   strings.TrimSpace(in.AuthorName),
-		Category:     strings.TrimSpace(in.Category),
-		Status:       status,
-		ViewCount:    0,
-		CommentCount: 0,
-		CreatedAt:    now,
-		UpdatedAt:    now,
-	}
-	if status == PostStatusPublished {
-		post.PublishedAt = &now
-	}
-
-	slug := buildSlug(in.Slug)
+// GetPostBySlug 按 slug 获取文章详情
+func (s *PostService) GetPostBySlug(slug string) (*Post, error) {
+	slug = strings.TrimSpace(slug)
 	if slug == "" {
-		slug = buildSlug(title)
+		return nil, ErrInvalidPost
 	}
-	uniqueSlug, err := s.resolveSlug(ctx, slug, 0)
+	p, err := s.repo.FindPostBySlug(slug)
 	if err != nil {
 		return nil, err
 	}
-	post.Slug = uniqueSlug
+	if p == nil {
+		return nil, ErrPostNotFound
+	}
+	p.ViewCount++
+	if err := s.repo.SavePost(p); err != nil {
+		return nil, err
+	}
+	p.HTML = RenderMarkdown(p.Content)
+	return p, nil
+}
 
-	if err := s.store.CreatePost(ctx, post); err != nil {
+// CreatePost 新建文章
+func (s *PostService) CreatePost(in PostInput) (*Post, error) {
+	in.Title = strings.TrimSpace(in.Title)
+	in.Content = strings.TrimSpace(in.Content)
+	if in.Title == "" || in.Content == "" {
+		return nil, ErrInvalidPost
+	}
+	if in.Author == "" {
+		in.Author = "anonymous"
+	}
+
+	status := PostStatus(strings.TrimSpace(string(in.Status)))
+	if status == "" {
+		status = PostStatusPublished
+	}
+	if status != PostStatusDraft && status != PostStatusPublished {
+		return nil, ErrInvalidPost
+	}
+
+	slug, err := s.uniqueSlug(in.Slug, in.Title, 0)
+	if err != nil {
 		return nil, err
 	}
 
 	tags := normalizeTags(in.Tags)
-	if len(tags) > 0 {
-		if err := s.store.AttachTags(ctx, post.ID, tags); err != nil {
-			return nil, err
-		}
+	summary := strings.TrimSpace(in.Summary)
+	if summary == "" {
+		summary = Summarize(in.Content, 140)
 	}
-	post.Tags = tags
 
-	s.decorate(post)
-	return post, nil
+	now := time.Now()
+	p := &Post{
+		Title:     in.Title,
+		Slug:      slug,
+		Summary:   summary,
+		Content:   in.Content,
+		HTML:      RenderMarkdown(in.Content),
+		Author:    in.Author,
+		Status:    status,
+		Tags:      tags,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if status == PostStatusPublished {
+		p.PublishedAt = &now
+	}
+
+	if err := s.repo.SavePost(p); err != nil {
+		return nil, err
+	}
+	s.ensureTags(tags)
+	return s.repo.FindPost(p.ID)
 }
 
-// UpdatePost 更新文章，非作者不可修改。
-func (s *PostService) UpdatePost(ctx context.Context, in PostInput) (*Post, error) {
-	if in.ID <= 0 {
-		return nil, fmt.Errorf("%w: id must be positive", ErrInvalidInput)
-	}
-	title, content, err := validatePostInput(in)
+// UpdatePost 更新文章
+func (s *PostService) UpdatePost(id int64, in PostInput) (*Post, error) {
+	p, err := s.repo.FindPost(id)
 	if err != nil {
 		return nil, err
 	}
-
-	existing, err := s.store.FindPostByID(ctx, in.ID)
-	if err != nil {
-		return nil, err
-	}
-	if existing == nil {
+	if p == nil {
 		return nil, ErrPostNotFound
 	}
-	if in.AuthorID > 0 && in.AuthorID != existing.AuthorID {
-		return nil, ErrForbidden
-	}
 
-	existing.Title = title
-	existing.Content = content
-	existing.Summary = strings.TrimSpace(in.Summary)
-	existing.Category = strings.TrimSpace(in.Category)
-	if strings.TrimSpace(in.AuthorName) != "" {
-		existing.AuthorName = strings.TrimSpace(in.AuthorName)
-	}
-
-	if raw := strings.TrimSpace(in.Slug); raw != "" {
-		newSlug := buildSlug(raw)
-		if newSlug == "" {
-			newSlug = buildSlug(title)
-		}
-		if newSlug != existing.Slug {
-			uniqueSlug, err := s.resolveSlug(ctx, newSlug, existing.ID)
-			if err != nil {
-				return nil, err
-			}
-			existing.Slug = uniqueSlug
-		}
-	}
-
-	nextStatus := normalizeStatus(in.Status)
-	if nextStatus != existing.Status {
-		existing.Status = nextStatus
-		if nextStatus == PostStatusPublished && existing.PublishedAt == nil {
-			now := time.Now().UTC()
-			existing.PublishedAt = &now
-		}
-	}
-	existing.UpdatedAt = time.Now().UTC()
-
-	if err := s.store.UpdatePost(ctx, existing); err != nil {
-		return nil, err
-	}
-
-	if in.Tags != nil {
-		tags := normalizeTags(in.Tags)
-		if err := s.store.AttachTags(ctx, existing.ID, tags); err != nil {
-			return nil, err
-		}
-		existing.Tags = tags
-	}
-
-	s.decorate(existing)
-	return existing, nil
-}
-
-// DeletePost 删除文章，非作者且非管理员不可删除。
-func (s *PostService) DeletePost(ctx context.Context, id int64, operatorID int64, isAdmin bool) error {
-	if id <= 0 {
-		return fmt.Errorf("%w: id must be positive", ErrInvalidInput)
-	}
-	post, err := s.store.FindPostByID(ctx, id)
-	if err != nil {
-		return err
-	}
-	if post == nil {
-		return ErrPostNotFound
-	}
-	if !isAdmin && operatorID > 0 && operatorID != post.AuthorID {
-		return ErrForbidden
-	}
-	return s.store.DeletePost(ctx, id)
-}
-
-// PublishPost 发布文章。
-func (s *PostService) PublishPost(ctx context.Context, id int64, operatorID int64) (*Post, error) {
-	return s.changeStatus(ctx, id, operatorID, PostStatusPublished)
-}
-
-// UnpublishPost 撤回为草稿。
-func (s *PostService) UnpublishPost(ctx context.Context, id int64, operatorID int64) (*Post, error) {
-	return s.changeStatus(ctx, id, operatorID, PostStatusDraft)
-}
-
-func (s *PostService) changeStatus(ctx context.Context, id int64, operatorID int64, status PostStatus) (*Post, error) {
-	if id <= 0 {
-		return nil, fmt.Errorf("%w: id must be positive", ErrInvalidInput)
-	}
-	post, err := s.store.FindPostByID(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	if post == nil {
-		return nil, ErrPostNotFound
-	}
-	if operatorID > 0 && operatorID != post.AuthorID {
-		return nil, ErrForbidden
-	}
-
-	post.Status = status
-	if status == PostStatusPublished && post.PublishedAt == nil {
-		now := time.Now().UTC()
-		post.PublishedAt = &now
-	}
-	post.UpdatedAt = time.Now().UTC()
-
-	if err := s.store.UpdatePost(ctx, post); err != nil {
-		return nil, err
-	}
-	s.decorate(post)
-	return post, nil
-}
-
-// ListTags 标签云（按文章数倒序）。
-func (s *PostService) ListTags(ctx context.Context) ([]Tag, error) {
-	tags, err := s.store.ListTags(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if tags == nil {
-		tags = []Tag{}
-	}
-	sort.SliceStable(tags, func(i, j int) bool {
-		if tags[i].Count != tags[j].Count {
-			return tags[i].Count > tags[j].Count
-		}
-		return tags[i].Name < tags[j].Name
-	})
-	return tags, nil
-}
-
-// ListCategories 分类列表。
-func (s *PostService) ListCategories(ctx context.Context) ([]string, error) {
-	categories, err := s.store.ListCategories(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if categories == nil {
-		categories = []string{}
-	}
-	sort.Strings(categories)
-	return categories, nil
-}
-
-// AddComment 发表评论。
-func (s *PostService) AddComment(ctx context.Context, in CommentInput) (*Comment, error) {
+	title := strings.TrimSpace(in.Title)
 	content := strings.TrimSpace(in.Content)
-	if in.PostID <= 0 {
-		return nil, fmt.Errorf("%w: post_id is required", ErrInvalidInput)
-	}
-	if in.AuthorID <= 0 {
-		return nil, fmt.Errorf("%w: author is required", ErrInvalidInput)
-	}
-	if content == "" {
-		return nil, fmt.Errorf("%w: comment content is required", ErrInvalidInput)
-	}
-	if len([]rune(content)) > maxCommentLength {
-		return nil, fmt.Errorf("%w: comment too long (max %d)", ErrInvalidInput, maxCommentLength)
+	if title == "" || content == "" {
+		return nil, ErrInvalidPost
 	}
 
-	post, err := s.store.FindPostByID(ctx, in.PostID)
-	if err != nil {
-		return nil, err
-	}
-	if post == nil {
-		return nil, ErrPostNotFound
-	}
-	if post.Status != PostStatusPublished {
-		return nil, fmt.Errorf("%w: cannot comment on unpublished post", ErrInvalidInput)
-	}
+	p.Title = title
+	p.Content = content
+	p.HTML = RenderMarkdown(content)
 
-	if in.ParentID > 0 {
-		parent, err := s.store.FindCommentByID(ctx, in.ParentID)
+	if strings.TrimSpace(in.Summary) != "" {
+		p.Summary = strings.TrimSpace(in.Summary)
+	} else {
+		p.Summary = Summarize(content, 140)
+	}
+	if strings.TrimSpace(in.Author) != "" {
+		p.Author = strings.TrimSpace(in.Author)
+	}
+	if strings.TrimSpace(string(in.Status)) != "" {
+		st := PostStatus(strings.TrimSpace(string(in.Status)))
+		if st != PostStatusDraft && st != PostStatusPublished {
+			return nil, ErrInvalidPost
+		}
+		if st == PostStatusPublished && p.PublishedAt == nil {
+			now := time.Now()
+			p.PublishedAt = &now
+		}
+		p.Status = st
+	}
+	if strings.TrimSpace(in.Slug) != "" {
+		slug, err := s.uniqueSlug(in.Slug, title, id)
 		if err != nil {
 			return nil, err
 		}
-		if parent == nil || parent.PostID != in.PostID {
-			return nil, ErrCommentNotFound
-		}
+		p.Slug = slug
 	}
+	p.Tags = normalizeTags(in.Tags)
+	p.UpdatedAt = time.Now()
 
-	comment := &Comment{
-		PostID:     in.PostID,
-		AuthorID:   in.AuthorID,
-		AuthorName: strings.TrimSpace(in.AuthorName),
-		Content:    content,
-		ParentID:   in.ParentID,
-		CreatedAt:  time.Now().UTC(),
-	}
-	if err := s.store.CreateComment(ctx, comment); err != nil {
+	if err := s.repo.SavePost(p); err != nil {
 		return nil, err
 	}
-	return comment, nil
+	s.ensureTags(p.Tags)
+	return s.repo.FindPost(id)
 }
 
-// ListComments 文章评论（树形结构，按时间正序）。
-func (s *PostService) ListComments(ctx context.Context, postID int64) ([]Comment, error) {
-	if postID <= 0 {
-		return nil, fmt.Errorf("%w: post_id is required", ErrInvalidInput)
-	}
-	comments, err := s.store.ListComments(ctx, postID)
-	if err != nil {
-		return nil, err
-	}
-	if comments == nil {
-		return []Comment{}, nil
-	}
-	return buildCommentTree(comments), nil
-}
-
-// DeleteComment 删除评论，作者或管理员可删。
-func (s *PostService) DeleteComment(ctx context.Context, id int64, operatorID int64, isAdmin bool) error {
-	if id <= 0 {
-		return fmt.Errorf("%w: id must be positive", ErrInvalidInput)
-	}
-	comment, err := s.store.FindCommentByID(ctx, id)
+// DeletePost 删除文章（同时清理其下所有评论）
+func (s *PostService) DeletePost(id int64) error {
+	p, err := s.repo.FindPost(id)
 	if err != nil {
 		return err
 	}
-	if comment == nil {
-		return ErrCommentNotFound
-	}
-	if !isAdmin && operatorID > 0 && operatorID != comment.AuthorID {
-		return ErrForbidden
-	}
-	return s.store.DeleteComment(ctx, id)
-}
-
-// ---------------------------------------------------------------------------
-// 内部辅助
-// ---------------------------------------------------------------------------
-
-// decorate 补全渲染字段（HTML / 摘要 / 阅读时长）。
-func (s *PostService) decorate(p *Post) {
 	if p == nil {
-		return
+		return ErrPostNotFound
 	}
-	p.ContentHTML = renderMarkdown(p.Content)
-	p.Excerpt = buildExcerpt(p.Summary, p.Content, excerptLength)
-	p.ReadingMinutes = readingMinutes(p.Content)
+	comments, err := s.repo.ListComments(id)
+	if err != nil {
+		return err
+	}
+	for _, c := range comments {
+		if err := s.repo.DeleteComment(c.ID); err != nil {
+			return err
+		}
+	}
+	return s.repo.DeletePost(id)
 }
 
-// resolveSlug 保证 slug 唯一。
-func (s *PostService) resolveSlug(ctx context.Context, base string, excludeID int64) (string, error) {
+// PublishPost 发布文章（草稿 -> 已发布）
+func (s *PostService) PublishPost(id int64) (*Post, error) {
+	p, err := s.repo.FindPost(id)
+	if err != nil {
+		return nil, err
+	}
+	if p == nil {
+		return nil, ErrPostNotFound
+	}
+	if p.Status == PostStatusPublished {
+		return p, nil
+	}
+	now := time.Now()
+	p.Status = PostStatusPublished
+	p.PublishedAt = &now
+	p.UpdatedAt = now
+	if err := s.repo.SavePost(p); err != nil {
+		return nil, err
+	}
+	return s.repo.FindPost(id)
+}
+
+// ------------------------------ 标签服务 ------------------------------
+
+// ListTags 返回全部标签及其文章数量（按数量倒序）
+func (s *PostService) ListTags() ([]Tag, error) {
+	return s.repo.ListTags()
+}
+
+// ListPostsByTag 按标签查询文章
+func (s *PostService) ListPostsByTag(tag string, q PostQuery) (*PageResult, error) {
+	q.Tag = tag
+	return s.ListPosts(q)
+}
+
+func (s *PostService) ensureTags(tags []string) {
+	for _, t := range tags {
+		_ = s.repo.SaveTag(&Tag{Name: t, Slug: t})
+	}
+}
+
+func (s *PostService) uniqueSlug(raw, title string, excludeID int64) (string, error) {
+	base := strings.TrimSpace(raw)
+	if base == "" {
+		base = Slugify(title)
+	}
+	base = Slugify(base)
 	if base == "" {
 		base = "post"
 	}
-	candidate := base
-	for i := 2; i <= 100; i++ {
-		existing, err := s.store.FindPostBySlug(ctx, candidate)
-		if err != nil {
-			if errors.Is(err, ErrPostNotFound) {
-				return candidate, nil
-			}
-			return "", err
+	slug := base
+	for i := 2; i < 1000; i++ {
+		if !s.repo.ExistsSlug(slug, excludeID) {
+			return slug, nil
 		}
-		if existing == nil || existing.ID == excludeID {
-			return candidate, nil
-		}
-		candidate = fmt.Sprintf("%s-%d", base, i)
+		slug = fmt.Sprintf("%s-%d", base, i)
 	}
-	return fmt.Sprintf("%s-%d", base, time.Now().Unix()), nil
+	return "", ErrInvalidPost
 }
 
-func validatePostInput(in PostInput) (string, string, error) {
-	title := strings.TrimSpace(in.Title)
-	if title == "" {
-		return "", "", fmt.Errorf("%w: title is required", ErrInvalidInput)
+// ------------------------------ 评论服务 ------------------------------
+
+// ListComments 获取某篇文章的评论列表
+func (s *PostService) ListComments(postID int64) ([]Comment, error) {
+	if postID <= 0 {
+		return nil, ErrInvalidComment
 	}
-	if len([]rune(title)) > maxTitleLength {
-		return "", "", fmt.Errorf("%w: title too long (max %d)", ErrInvalidInput, maxTitleLength)
+	p, err := s.repo.FindPost(postID)
+	if err != nil {
+		return nil, err
 	}
-	content := strings.TrimSpace(in.Content)
-	if content == "" {
-		return "", "", fmt.Errorf("%w: content is required", ErrInvalidInput)
+	if p == nil {
+		return nil, ErrPostNotFound
 	}
-	if len([]rune(content)) > maxContentLength {
-		return "", "", fmt.Errorf("%w: content too long (max %d)", ErrInvalidInput, maxContentLength)
-	}
-	return title, content, nil
+	return s.repo.ListComments(postID)
 }
 
-func normalizeStatus(status PostStatus) PostStatus {
-	if status == PostStatusDraft || status == PostStatusPublished {
-		return status
+// AddComment 发表评论
+func (s *PostService) AddComment(postID int64, author, content string) (*Comment, error) {
+	author = strings.TrimSpace(author)
+	content = strings.TrimSpace(content)
+	if author == "" || content == "" {
+		return nil, ErrInvalidComment
 	}
-	return PostStatusDraft
+	if len([]rune(content)) > 1000 {
+		return nil, ErrInvalidComment
+	}
+	p, err := s.repo.FindPost(postID)
+	if err != nil {
+		return nil, err
+	}
+	if p == nil {
+		return nil, ErrPostNotFound
+	}
+	c := &Comment{
+		PostID:    postID,
+		Author:    author,
+		Content:   content,
+		CreatedAt: time.Now(),
+	}
+	if err := s.repo.SaveComment(c); err != nil {
+		return nil, err
+	}
+	return c, nil
 }
 
-func normalizeTags(names []string) []Tag {
-	seen := make(map[string]struct{}, len(names))
-	tags := make([]Tag, 0, len(names))
-	for _, name := range names {
-		name = strings.TrimSpace(name)
-		if name == "" {
-			continue
-		}
-		key := strings.ToLower(name)
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		tags = append(tags, Tag{Name: name, Slug: buildSlug(name)})
+// DeleteComment 删除评论
+func (s *PostService) DeleteComment(id int64) error {
+	if id <= 0 {
+		return ErrInvalidComment
 	}
-	if len(tags) == 0 {
-		return nil
-	}
-	return tags
+	return s.repo.DeleteComment(id)
 }
 
-func newPageResult(list interface{}, total int64, page, pageSize int) *PageResult {
-	if pageSize <= 0 {
-		pageSize = defaultPageSize
-	}
-	pages := 0
-	if total > 0 {
-		pages = int((total + int64(pageSize) - 1) / int64(pageSize))
-	}
-	return &PageResult{
-		List:     list,
-		Total:    total,
-		Page:     page,
-		PageSize: pageSize,
-		Pages:    pages,
-	}
-}
-
-func buildCommentTree(list []Comment) []Comment {
-	index := make(map[int64]int, len(list))
-	for i := range list {
-		index[list[i].ID] = i
-	}
-	roots := make([]Comment, 0, len(list))
-	for i := range list {
-		c := list[i]
-		if c.ParentID > 0 {
-			if parentIdx, ok := index[c.ParentID]; ok && parentIdx != i {
-				parent := list[parentIdx]
-				parent.Children = append(parent.Children, c)
-				list[parentIdx] = parent
-				continue
-			}
-		}
-		roots = append(roots, c)
-	}
-	sort.SliceStable(roots, func(i, j int) bool { return roots[i].CreatedAt.Before(roots[j].CreatedAt) })
-	return roots
-}
-
-// buildSlug 生成 URL 友好的 slug。
-func buildSlug(raw string) string {
-	raw = strings.ToLower(strings.TrimSpace(raw))
-	if raw == "" {
-		return ""
-	}
-	var b strings.Builder
-	pendingDash := false
-	for _, r := range raw {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			b.WriteRune(r)
-			pendingDash = false
-			continue
-		}
-		if !pendingDash {
-			b.WriteRune('-')
-			pendingDash = true
-		}
-	}
-	slug := strings.Trim(b.String(), "-")
-	if slug == "" {
-		return ""
-	}
-	return slug
-}
-
-func buildExcerpt(summary, content string, limit int) string {
-	text := strings.TrimSpace(summary)
-	if text == "" {
-		text = plainText(content)
-	}
-	if limit <= 0 {
-		limit = excerptLength
-	}
-	runes := []rune(text)
-	if len(runes) <= limit {
-		return text
-	}
-	return string(runes[:limit]) + "..."
-}
-
-func readingMinutes(content string) int {
-	plain := plainText(content)
-	cjk, words := 0, 0
-	inWord := false
-	for _, r := range []rune(plain) {
-		if unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) {
-			cjk++
-			inWord = false
-			continue
-		}
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			if !inWord {
-				words++
-				inWord = true
-			}
-			continue
-		}
-		inWord = false
-	}
-	total := cjk + words
-	if total <= 0 {
-		return 1
-	}
-	minutes := total / wordsPerMinute
-	if total%wordsPerMinute != 0 {
-		minutes++
-	}
-	if minutes < 1 {
-		minutes = 1
-	}
-	return minutes
-}
-
-func plainText(md string) string {
-	s := strings.ReplaceAll(md, "\r\n", "\n")
-	s = fenceRe.ReplaceAllString(s, " ")
-	s = inlineCodeRe.ReplaceAllString(s, "$1")
-	s = imageRe.ReplaceAllString(s, "$1")
-	s = linkRe.ReplaceAllString(s, "$1")
-	s = boldRe.ReplaceAllString(s, "$1")
-	s = italicRe.ReplaceAllString(s, "$1")
-	s = strikeRe.ReplaceAllString(s, "$1")
-	s = headingRe.ReplaceAllString(s, "$2")
-	s = ulItemRe.ReplaceAllString(s, "$1")
-	s = olItemRe.ReplaceAllString(s, "$1")
-	s = strings.ReplaceAll(s, ">", " ")
-	s = strings.ReplaceAll(s, "\n", " ")
-	return strings.Join(strings.Fields(s), " ")
-}
-
-// ---------------------------------------------------------------------------
-// 轻量 Markdown 渲染
-// ---------------------------------------------------------------------------
+// --------------------------- Markdown 工具函数 ---------------------------
 
 var (
-	fenceRe      = regexp.MustCompile("(?s)`{3}([a-zA-Z0-9_+.-]*)[ \t]*\n(.*?)`{3}")
-	inlineCodeRe = regexp.MustCompile("`([^`\n]+)`")
-	headingRe    = regexp.MustCompile(`^(#{1,6})\s+(.*)$`)
-	hrRe         = regexp.MustCompile(`^(?:-{3,}|\*{3,}|_{3,})$`)
-	ulItemRe     = regexp.MustCompile(`^[-*+]\s+(.*)$`)
-	olItemRe     = regexp.MustCompile(`^\d+\.\s+(.*)$`)
-	imageRe      = regexp.MustCompile(`!\[([^\]]*)\]\(([^)\s]+)\)`)
-	linkRe       = regexp.MustCompile(`\[([^\]]+)\]\(([^)\s]+)\)`)
-	boldRe       = regexp.MustCompile(`\*\*([^*]+)\*\*`)
-	italicRe     = regexp.MustCompile(`\*([^*\n]+)\*`)
-	strikeRe     = regexp.MustCompile(`~~([^~]+)~~`)
+	reFence   = regexp.MustCompile("^(```|~~~)\\s*([A-Za-z0-9+-]*)\\s*$")
+	reHeading = regexp.MustCompile(`^(#{1,6})\s+(.*)$`)
+	reHr      = regexp.MustCompile(`^(-{3,}|\*{3,}|_{3,})$`)
+	reUl      = regexp.MustCompile(`^[*+-]\s+(.*)$`)
+	reOl      = regexp.MustCompile(`^\d+[.)]\s+(.*)$`)
+	reCode    = regexp.MustCompile("`([^`]+)`")
+	reImage   = regexp.MustCompile(`!\[([^\]]*)\]\(([^)\s]+)\)`)
+	reLink    = regexp.MustCompile(`\[([^\]]+)\]\(([^)\s]+)\)`)
+	reBold    = regexp.MustCompile(`\*\*([^*]+)\*\*`)
+	reItalic  = regexp.MustCompile(`\*([^*]+)\*`)
+	reStrike  = regexp.MustCompile(`~~([^~]+)~~`)
 )
 
-var htmlEscaper = strings.NewReplacer(
-	"&", "&amp;",
-	"<", "&lt;",
-	">", "&gt;",
-	"\"", "&quot;",
-	"'", "&#39;",
-)
-
-func escapeHTML(s string) string {
-	return htmlEscaper.Replace(s)
-}
-
-// renderMarkdown 将 Markdown 文本渲染为安全的 HTML 片段。
-func renderMarkdown(src string) string {
-	if strings.TrimSpace(src) == "" {
-		return ""
-	}
-
+// RenderMarkdown 将 Markdown 渲染为安全的 HTML（先做 HTML 转义，再解析语法）
+func RenderMarkdown(src string) string {
 	src = strings.ReplaceAll(src, "\r\n", "\n")
-
-	var blocks []string
-	src = fenceRe.ReplaceAllStringFunc(src, func(matched string) string {
-		groups := fenceRe.FindStringSubmatch(matched)
-		lang, body := "", matched
-		if len(groups) == 3 {
-			lang = groups[1]
-			body = groups[2]
-		}
-		blocks = append(blocks, renderCodeBlock(lang, body))
-		return fmt.Sprintf("@@CODEBLOCK%d@@", len(blocks)-1)
-	})
-
 	lines := strings.Split(src, "\n")
-	out := make([]string, 0, len(lines))
-	listType := ""
-	closeList := func() {
-		if listType != "" {
-			out = append(out, "</"+listType+">")
-			listType = ""
+
+	var out strings.Builder
+	para := make([]string, 0, 8)
+
+	flushPara := func() {
+		if len(para) == 0 {
+			return
 		}
+		out.WriteString("<p>" + renderInline(strings.Join(para, " ")) + "</p>\n")
+		para = para[:0]
 	}
 
-	for _, raw := range lines {
-		line := strings.TrimSpace(raw)
-		if line == "" {
-			closeList()
-			continue
-		}
-		if strings.HasPrefix(line, "@@CODEBLOCK") {
-			closeList()
-			out = append(out, line)
-			continue
-		}
-		if groups := headingRe.FindStringSubmatch(line); len(groups) == 3 {
-			closeList()
-			level := len(groups[1])
-			if level > 6 {
-				level = 6
-			}
-			out = append(out, fmt.Sprintf("<h%d>%s</h%d>", level, inlineFormat(groups[2]), level))
-			continue
-		}
-		if hrRe.MatchString(line) {
-			closeList()
-			out = append(out, "<hr />")
-			continue
-		}
-		if strings.HasPrefix(line, ">") {
-			closeList()
-			text := inlineFormat(strings.TrimSpace(strings.TrimPrefix(line, ">")))
-			out = append(out, "<blockquote><p>"+text+"</p></blockquote>")
-			continue
-		}
-		if groups := ulItemRe.FindStringSubmatch(line); len(groups) == 2 {
-			if listType != "ul" {
-				closeList()
-				out = append(out, "<ul>")
-				listType = "ul"
-			}
-			out = append(out, "<li>"+inlineFormat(strings.TrimSpace(groups[1]))+"</li>")
-			continue
-		}
-		if groups := olItemRe.FindStringSubmatch(line); len(groups) == 2 {
-			if listType != "ol" {
-				closeList()
-				out = append(out, "<ol>")
-				listType = "ol"
-			}
-			out = append(out, "<li>"+inlineFormat(strings.TrimSpace(groups[1]))+"</li>")
-			continue
-		}
-		closeList()
-		out = append(out, "<p>"+inlineFormat(line)+"</p>")
-	}
-	closeList()
+	for i := 0; i < len(lines); i++ {
+		trimmed := strings.TrimSpace(lines[i])
 
-	html := strings.Join(out, "\n")
-	for i, block := range blocks {
-		html = strings.ReplaceAll(html, fmt.Sprintf("@@CODEBLOCK%d@@", i), block)
+		// 围栏代码块
+		if m := reFence.FindStringSubmatch(trimmed); m != nil {
+			flushPara()
+			lang := m[2]
+			var code strings.Builder
+			i++
+			for i < len(lines) {
+				cur := strings.TrimSpace(lines[i])
+				if strings.HasPrefix(cur, m[1]) {
+					break
+				}
+				if code.Len() > 0 {
+					code.WriteString("\n")
+				}
+				code.WriteString(html.EscapeString(lines[i]))
+				i++
+			}
+			if lang == "" {
+				out.WriteString("<pre><code>" + code.String() + "</code></pre>\n")
+			} else {
+				out.WriteString(fmt.Sprintf("<pre><code %s>%s</code></pre>\n",
+					fmt.Sprintf("%q", "language-"+html.EscapeString(lang)), code.String()))
+			}
+			continue
+		}
+
+		if trimmed == "" {
+			flushPara()
+			continue
+		}
+
+		// 标题
+		if m := reHeading.FindStringSubmatch(trimmed); m != nil {
+			flushPara()
+			level := len(m[1])
+			out.WriteString(fmt.Sprintf("<h%d>%s</h%d>\n", level, renderInline(m[2]), level))
+			continue
+		}
+
+		// 分割线
+		if reHr.MatchString(trimmed) {
+			flushPara()
+			out.WriteString("<hr />\n")
+			continue
+		}
+
+		// 引用块
+		if strings.HasPrefix(trimmed, ">") {
+			flushPara()
+			quote := make([]string, 0, 4)
+			for i < len(lines) && strings.HasPrefix(strings.TrimSpace(lines[i]), ">") {
+				q := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(lines[i]), ">"))
+				quote = append(quote, q)
+				i++
+			}
+			i--
+			out.WriteString("<blockquote><p>" + renderInline(strings.Join(quote, " ")) + "</p></blockquote>\n")
+			continue
+		}
+
+		// 无序列表
+		if m := reUl.FindStringSubmatch(trimmed); m != nil {
+			flushPara()
+			out.WriteString("<ul>\n")
+			for i < len(lines) {
+				mm := reUl.FindStringSubmatch(strings.TrimSpace(lines[i]))
+				if mm == nil {
+					break
+				}
+				out.WriteString("<li>" + renderInline(mm[1]) + "</li>\n")
+				i++
+			}
+			i--
+			out.WriteString("</ul>\n")
+			continue
+		}
+
+		// 有序列表
+		if m := reOl.FindStringSubmatch(trimmed); m != nil {
+			flushPara()
+			out.WriteString("<ol>\n")
+			for i < len(lines) {
+				mm := reOl.FindStringSubmatch(strings.TrimSpace(lines[i]))
+				if mm == nil {
+					break
+				}
+				out.WriteString("<li>" + renderInline(mm[1]) + "</li>\n")
+				i++
+			}
+			i--
+			out.WriteString("</ol>\n")
+			continue
+		}
+
+		para = append(para, trimmed)
 	}
-	return html
+	flushPara()
+	return out.String()
 }
 
-func renderCodeBlock(lang, body string) string {
-	attrs := ""
-	if lang != "" {
-		attrs = fmt.Sprintf(" class=\"language-%s\"", escapeHTML(lang))
-	}
-	return "<pre><code" + attrs + ">" + escapeHTML(strings.TrimRight(body, "\n")) + "</code></pre>"
-}
-
-func inlineFormat(text string) string {
-	s := escapeHTML(text)
-	s = inlineCodeRe.ReplaceAllStringFunc(s, func(matched string) string {
-		inner := strings.TrimSuffix(strings.TrimPrefix(matched, "`"), "`")
-		return "<code>" + inner + "</code>"
-	})
-	s = imageRe.ReplaceAllString(s, "<img src=\"$2\" alt=\"$1\" />")
-	s = linkRe.ReplaceAllString(s, "<a href=\"$2\" target=\"_blank\" rel=\"noopener\">$1</a>")
-	s = boldRe.ReplaceAllString(s, "<strong>$1</strong>")
-	s = italicRe.ReplaceAllString(s, "<em>$1</em>")
-	s = strikeRe.ReplaceAllString(s, "<del>$1</del>")
+// renderInline 处理行内语法：行内代码 / 图片 / 链接 / 加粗 / 斜体 / 删除线
+func renderInline(text string) string {
+	s := html.EscapeString(text)
+	s = reCode.ReplaceAllString(s, "<code>$1</code>")
+	s = reImage.ReplaceAllString(s, "<img src=\"$2\" alt=\"$1\" />")
+	s = reLink.ReplaceAllString(s, "<a href=\"$2\" target=\"_blank\" rel=\"noopener\">$1</a>")
+	s = reBold.ReplaceAllString(s, "<strong>$1</strong>")
+	s = reItalic.ReplaceAllString(s, "<em>$1</em>")
+	s = reStrike.ReplaceAllString(s, "<del>$1</del>")
 	return s
+}
+
+// Summarize 去掉 Markdown 标记后截取纯文本摘要
+func Summarize(md string, maxLen int) string {
+	if maxLen <= 0 {
+		maxLen = 140
+	}
+	s := strings.ReplaceAll(md, "\r\n", "\n")
+
+	var b strings.Builder
+	for _, line := range strings.Split(s, "\n") {
+		t := strings.TrimSpace(line)
+		t = strings.TrimLeft(t, "#>*-+ ")
+		if t == "" {
+			continue
+		}
+		b.WriteString(t)
+		b.WriteString(" ")
+	}
+	s = b.String()
+
+	s = reImage.ReplaceAllString(s, "$1")
+	s = reLink.ReplaceAllString(s, "$1")
+	s = reCode.ReplaceAllString(s, "$1")
+	s = reBold.ReplaceAllString(s, "$1")
+	s = reItalic.ReplaceAllString(s, "$1")
+	s = reStrike.ReplaceAllString(s, "$1")
+	s = strings.Join(strings.Fields(s), " ")
+
+	runes := []rune(s)
+	if len(runes) > maxLen {
+		return string(runes[:maxLen]) + "..."
+	}
+	return s
+}
+
+// Slugify 生成 URL 友好的 slug（保留中文等 Unicode 字母数字）
+func Slugify(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	var b strings.Builder
+	lastDash := false
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+			lastDash = false
+			continue
+		}
+		if !lastDash && b.Len() > 0 {
+			b.WriteRune('-')
+			lastDash = true
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	if out == "" {
+		out = "post"
+	}
+	return out
+}
+
+// normalizeTags 标签去重 + 转 slug
+func normalizeTags(tags []string) []string {
+	seen := make(map[string]bool)
+	out := make([]string, 0, len(tags))
+	for _, t := range tags {
+		t = strings.TrimSpace(t)
+		if t == "" {
+			continue
+		}
+		slug := Slugify(t)
+		if slug == "" || seen[slug] {
+			continue
+		}
+		seen[slug] = true
+		out = append(out, slug)
+	}
+	return out
 }

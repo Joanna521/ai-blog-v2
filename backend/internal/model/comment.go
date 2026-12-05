@@ -2,262 +2,163 @@ package model
 
 import (
 	"errors"
-	"sort"
 	"strings"
 	"time"
 
 	"gorm.io/gorm"
 )
 
-// 评论状态常量
-const (
-	// CommentStatusPending 待审核
-	CommentStatusPending = "pending"
-	// CommentStatusApproved 已通过（默认）
-	CommentStatusApproved = "approved"
-	// CommentStatusSpam 垃圾评论
-	CommentStatusSpam = "spam"
-)
-
-const (
-	// CommentMaxContentLength 单条评论允许的最大字符数
-	CommentMaxContentLength = 2000
-	// CommentMaxDepth 允许的最大回复层级
-	CommentMaxDepth = 3
-	// CommentDefaultPageSize 评论列表默认分页大小
-	CommentDefaultPageSize = 20
-	// CommentMaxPageSize 评论列表最大分页大小
-	CommentMaxPageSize = 100
-)
-
-var (
-	ErrCommentContentEmpty   = errors.New("评论内容不能为空")
-	ErrCommentContentTooLong = errors.New("评论内容超出长度限制")
-	ErrCommentPostRequired   = errors.New("评论必须关联一篇文章")
-	ErrCommentInvalidStatus  = errors.New("非法的评论状态")
-	ErrCommentDepthExceeded  = errors.New("评论层级过深")
-	ErrCommentNotFound       = errors.New("评论不存在")
-)
-
-// Comment 文章评论模型。
-// 通过 ParentID 支持一级嵌套回复，RootID 冗余存储顶级评论 ID 便于按楼层聚合。
+// Comment 表示一篇博客文章下的评论（支持一级回复）。
 type Comment struct {
-	ID          uint           `gorm:"primaryKey;autoIncrement" json:"id"`
-	PostID      uint           `gorm:"column:post_id;index;not null" json:"post_id"`
-	Post        Post           `gorm:"foreignKey:PostID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE" json:"-"`
-	UserID      uint           `gorm:"column:user_id;index;not null" json:"user_id"`
-	User        User           `gorm:"foreignKey:UserID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE" json:"user,omitempty"`
-	ParentID    uint           `gorm:"column:parent_id;index" json:"parent_id"`
-	RootID      uint           `gorm:"column:root_id;index" json:"root_id"`
-	ReplyToID   uint           `gorm:"column:reply_to_id" json:"reply_to_id"`
-	ReplyToName string         `gorm:"column:reply_to_name;size:64" json:"reply_to_name,omitempty"`
-	Content     string         `gorm:"column:content;type:text;not null" json:"content"`
-	IP          string         `gorm:"column:ip;size:64" json:"ip,omitempty"`
-	UserAgent   string         `gorm:"column:user_agent;size:255" json:"-"`
-	LikeCount   int            `gorm:"column:like_count;not null;default:0" json:"like_count"`
-	Status      string         `gorm:"column:status;size:16;not null;default:approved;index" json:"status"`
-	CreatedAt   time.Time      `gorm:"column:created_at;index" json:"created_at"`
-	UpdatedAt   time.Time      `gorm:"column:updated_at" json:"updated_at"`
-	DeletedAt   gorm.DeletedAt `gorm:"column:deleted_at;index" json:"-"`
+	// ID 主键
+	ID uint `gorm:"primaryKey" json:"id"`
+
+	// ArticleID 所属文章 ID
+	ArticleID uint `gorm:"column:article_id;index;not null" json:"articleId"`
+
+	// UserID 评论作者用户 ID（0 表示游客评论）
+	UserID uint `gorm:"column:user_id;index;not null" json:"userId"`
+
+	// ParentID 直接父评论 ID，0 表示顶级评论
+	ParentID uint `gorm:"column:parent_id;index;default:0" json:"parentId"`
+
+	// RootID 顶级评论 ID，便于按楼聚合查询，0 表示自身即顶级
+	RootID uint `gorm:"column:root_id;index;default:0" json:"rootId"`
+
+	// ReplyToName 被回复者昵称（冗余字段，前端展示 "回复 xxx" 用）
+	ReplyToName string `gorm:"column:reply_to_name;type:varchar(64)" json:"replyToName"`
+
+	// AuthorName 冗余的作者昵称，避免列表查询联表
+	AuthorName string `gorm:"column:author_name;type:varchar(64)" json:"authorName"`
+
+	// AuthorAvatar 冗余的作者头像地址
+	AuthorAvatar string `gorm:"column:author_avatar;type:varchar(255)" json:"authorAvatar"`
+
+	// Content 评论正文（纯文本或轻量 Markdown）
+	Content string `gorm:"type:text;not null" json:"content"`
+
+	// IP 评论者 IP，用于风控与展示归属地
+	IP string `gorm:"type:varchar(64)" json:"-"`
+
+	// Status 状态：pending 待审核 / published 已发布 / deleted 已删除 / spam 垃圾
+	Status string `gorm:"type:varchar(16);default:'published'" json:"status"`
+
+	// LikeCount 点赞数
+	LikeCount int `gorm:"column:like_count;default:0" json:"likeCount"`
+
+	// CreatedAt 创建时间
+	CreatedAt time.Time `gorm:"column:created_at" json:"createdAt"`
+
+	// UpdatedAt 更新时间
+	UpdatedAt time.Time `gorm:"column:updated_at" json:"updatedAt"`
+
+	// DeletedAt 软删除时间
+	DeletedAt gorm.DeletedAt `gorm:"index" json:"-"`
 }
 
-// TableName 指定 GORM 表名
+// TableName 指定表名。
 func (Comment) TableName() string {
 	return "comments"
 }
 
-// BeforeCreate 入库前钩子：补默认值并做合法性校验
-func (c *Comment) BeforeCreate(_ *gorm.DB) error {
-	c.Normalize()
-	if c.Status == "" {
-		c.Status = CommentStatusApproved
-	}
-	if err := c.Validate(); err != nil {
-		return err
-	}
-	if c.CreatedAt.IsZero() {
-		c.CreatedAt = time.Now()
-	}
-	c.UpdatedAt = c.CreatedAt
-	return nil
-}
+const (
+	// CommentStatusPending 待审核
+	CommentStatusPending = "pending"
+	// CommentStatusPublished 已发布
+	CommentStatusPublished = "published"
+	// CommentStatusDeleted 已删除
+	CommentStatusDeleted = "deleted"
+	// CommentStatusSpam 垃圾评论
+	CommentStatusSpam = "spam"
+)
 
-// BeforeUpdate 更新前钩子
-func (c *Comment) BeforeUpdate(_ *gorm.DB) error {
-	c.Normalize()
-	if err := c.Validate(); err != nil {
-		return err
-	}
-	c.UpdatedAt = time.Now()
-	return nil
-}
+// 评论长度限制
+const (
+	CommentMinLen = 1
+	CommentMaxLen = 2000
+)
 
-// Normalize 清理内容首尾空白，并统一状态大小写
-func (c *Comment) Normalize() {
+// ErrCommentContentEmpty 评论内容为空
+var ErrCommentContentEmpty = errors.New("评论内容不能为空")
+
+// ErrCommentContentTooLong 评论过长
+var ErrCommentContentTooLong = errors.New("评论内容过长")
+
+// ErrCommentArticleInvalid 文章 ID 非法
+var ErrCommentArticleInvalid = errors.New("文章 ID 非法")
+
+// Normalize 清洗并校验评论字段，同时补全 RootID。
+// 规则：去除首尾空白；ParentID 为 0 时 RootID 也为 0。
+func (c *Comment) Normalize() error {
 	c.Content = strings.TrimSpace(c.Content)
-	c.Status = strings.TrimSpace(strings.ToLower(c.Status))
+	c.AuthorName = strings.TrimSpace(c.AuthorName)
 	c.ReplyToName = strings.TrimSpace(c.ReplyToName)
-	if c.ParentID == 0 {
-		c.RootID = 0
-	}
-}
 
-// Validate 校验评论字段合法性
-func (c *Comment) Validate() error {
-	if strings.TrimSpace(c.Content) == "" {
+	if c.ArticleID == 0 {
+		return ErrCommentArticleInvalid
+	}
+	if len(c.Content) < CommentMinLen {
 		return ErrCommentContentEmpty
 	}
-	if len([]rune(c.Content)) > CommentMaxContentLength {
+	if len([]rune(c.Content)) > CommentMaxLen {
 		return ErrCommentContentTooLong
 	}
-	if c.PostID == 0 {
-		return ErrCommentPostRequired
+	if c.ParentID == 0 {
+		c.RootID = 0
+	} else if c.RootID == 0 {
+		// 顶级评论时 RootID 即自身 ParentID
+		c.RootID = c.ParentID
 	}
-	switch c.Status {
-	case "", CommentStatusPending, CommentStatusApproved, CommentStatusSpam:
-	default:
-		return ErrCommentInvalidStatus
+	if c.Status == "" {
+		c.Status = CommentStatusPublished
 	}
 	return nil
 }
 
-// IsApproved 是否为已通过审核的评论
-func (c *Comment) IsApproved() bool {
-	return c.Status == CommentStatusApproved
-}
-
-// IsReply 是否为回复（有父评论）
+// IsReply 是否为回复（非顶级评论）。
 func (c *Comment) IsReply() bool {
-	return c.ParentID > 0
+	return c.ParentID != 0
 }
 
-// Depth 计算评论层级，顶级评论为 1
-func (c *Comment) Depth() int {
-	if c.ParentID == 0 {
-		return 1
-	}
-	return 2
-}
-
-// CreateCommentInput 创建评论的请求参数
- type CreateCommentInput struct {
-	PostID    uint   `json:"post_id" binding:"required"`
-	ParentID  uint   `json:"parent_id"`
-	ReplyToID uint   `json:"reply_to_id"`
-	Content   string `json:"content" binding:"required"`
-}
-
-// ToComment 将请求参数转换为评论实体，userID 为当前登录用户
-func (in *CreateCommentInput) ToComment(userID uint) (*Comment, error) {
-	if in == nil {
-		return nil, ErrCommentContentEmpty
-	}
-	comment := &Comment{
-		PostID:    in.PostID,
-		UserID:    userID,
-		ParentID:  in.ParentID,
-		RootID:    in.ParentID,
-		ReplyToID: in.ReplyToID,
-		Content:   in.Content,
-		Status:    CommentStatusApproved,
-	}
-	comment.Normalize()
-	if err := comment.Validate(); err != nil {
-		return nil, err
-	}
-	return comment, nil
-}
-
-// ListCommentsInput 评论列表查询参数
-type ListCommentsInput struct {
-	PostID   uint   `form:"post_id" json:"post_id"`
-	Status   string `form:"status" json:"status"`
-	Keyword  string `form:"keyword" json:"keyword"`
-	Page     int    `form:"page" json:"page"`
-	PageSize int    `form:"page_size" json:"page_size"`
-}
-
-// Normalize 规整分页与状态参数
-func (in *ListCommentsInput) Normalize() {
-	if in == nil {
-		return
-	}
-	in.Status = strings.TrimSpace(strings.ToLower(in.Status))
-	switch in.Status {
-	case CommentStatusPending, CommentStatusApproved, CommentStatusSpam:
-	default:
-		in.Status = ""
-	}
-	in.Keyword = strings.TrimSpace(in.Keyword)
-	if in.Page < 1 {
-		in.Page = 1
-	}
-	if in.PageSize < 1 {
-		in.PageSize = CommentDefaultPageSize
-	}
-	if in.PageSize > CommentMaxPageSize {
-		in.PageSize = CommentMaxPageSize
-	}
-}
-
-// Offset 计算 SQL offset
-func (in ListCommentsInput) Offset() int {
-	return (in.Page - 1) * in.PageSize
-}
-
-// Limit 返回分页大小
-func (in ListCommentsInput) Limit() int {
-	return in.PageSize
-}
-
-// CommentTreeNode 评论树节点，用于前端嵌套渲染
+// CommentTreeNode 评论树节点，用于返回给前端的嵌套结构。
 type CommentTreeNode struct {
-	Comment  Comment           `json:"comment"`
-	Children []*CommentTreeNode `json:"children"`
+	Comment
+	Children []CommentTreeNode `json:"children"`
 }
 
-// BuildCommentTree 将扁平评论切片组装为树结构，按创建时间倒序排列
-func BuildCommentTree(list []Comment) []*CommentTreeNode {
-	if len(list) == 0 {
-		return []*CommentTreeNode{}
-	}
-
-	nodes := make(map[uint]*CommentTreeNode, len(list))
-	for i := range list {
-		item := list[i]
-		nodes[item.ID] = &CommentTreeNode{Comment: item}
-	}
-
-	roots := make([]*CommentTreeNode, 0, len(list))
-	for i := range list {
-		item := list[i]
-		node := nodes[item.ID]
-		parent, ok := nodes[item.ParentID]
-		if item.ParentID == 0 || !ok {
-			roots = append(roots, node)
-			continue
-		}
-		parent.Children = append(parent.Children, node)
-	}
-
-	var sortNodes func(nodes []*CommentTreeNode)
-	sortNodes = func(nodes []*CommentTreeNode) {
-		sort.SliceStable(nodes, func(i, j int) bool {
-			return nodes[i].Comment.CreatedAt.After(nodes[j].Comment.CreatedAt)
-		})
-		for _, node := range nodes {
-			sortNodes(node.Children)
-		}
-	}
-	sortNodes(roots)
-
-	return roots
+// CommentCreateInput 创建评论的请求参数。
+type CommentCreateInput struct {
+	ArticleID   uint   `json:"articleId"`
+	ParentID    uint   `json:"parentId"`
+	Content     string `json:"content"`
+	ReplyToName string `json:"replyToName"`
 }
 
-// CommentStat 评论统计信息
-type CommentStat struct {
-	Total    int `json:"total"`
-	Approved int `json:"approved"`
-	Pending  int `json:"pending"`
-	Spam     int `json:"spam"`
+// CommentListQuery 评论列表查询条件。
+type CommentListQuery struct {
+	ArticleID uint   `form:"articleId"`
+	UserID    uint   `form:"userId"`
+	Status    string `form:"status"`
+	Keyword   string `form:"keyword"`
+	Page      int    `form:"page"`
+	PageSize  int    `form:"pageSize"`
+}
+
+// Offset 计算分页偏移量。
+func (q *CommentListQuery) Offset() int {
+	if q.Page <= 0 {
+		q.Page = 1
+	}
+	return (q.Page - 1) * q.Limit()
+}
+
+// Limit 计算每页条数，默认 20，最大 100。
+func (q *CommentListQuery) Limit() int {
+	if q.PageSize <= 0 {
+		return 20
+	}
+	if q.PageSize > 100 {
+		return 100
+	}
+	return q.PageSize
 }

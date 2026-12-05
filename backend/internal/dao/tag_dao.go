@@ -1,804 +1,434 @@
 package dao
 
 import (
-	"context"
 	"errors"
 	"fmt"
-	"regexp"
 	"strings"
-	"sync"
 	"time"
+	"unicode"
 
 	"gorm.io/gorm"
 )
 
-// -----------------------------------------------------------------------------
-// 错误定义
-// -----------------------------------------------------------------------------
-
-var (
-	// ErrTagNotFound 表示指定标签不存在
-	ErrTagNotFound = errors.New("dao: tag not found")
-	// ErrTagDuplicated 表示标签名称或 slug 已存在
-	ErrTagDuplicated = errors.New("dao: tag already exists")
-	// ErrInvalidTag 表示标签参数非法
-	ErrInvalidTag = errors.New("dao: invalid tag")
-	// ErrNilDB 表示 DAO 尚未初始化数据库连接
-	ErrNilDB = errors.New("dao: gorm db is not initialized")
-)
-
-// -----------------------------------------------------------------------------
-// 常量
-// -----------------------------------------------------------------------------
-
-const (
-	// TableTag 标签主表
-	TableTag = "tags"
-	// TableArticleTag 文章-标签关联表（由文章模块维护，此处仅做统计查询）
-	TableArticleTag = "article_tags"
-
-	// TagNameMaxLen 标签名称最大长度（按字符数计算）
-	TagNameMaxLen = 64
-	// TagSlugMaxLen 标签 slug 最大长度
-	TagSlugMaxLen = 80
-	// TagColorMaxLen 标签颜色值最大长度，例如 #409EFF
-	TagColorMaxLen = 16
-
-	// DefaultTagPageSize 默认分页大小
-	DefaultTagPageSize = 20
-	// MaxTagPageSize 最大分页大小
-	MaxTagPageSize = 100
-
-	// slugSuffixMaxRetry slug 冲突时的最大重试次数
-	slugSuffixMaxRetry = 500
-)
-
-var (
-	// tagNonSlugRe 非 slug 合法字符（保留数字、英文、中文），统一替换为 -
-	tagNonSlugRe = regexp.MustCompile("[^0-9a-zA-Z\u4e00-\u9fa5]+")
-	// tagMultiDashRe 连续的 - 合并为一个
-	tagMultiDashRe = regexp.MustCompile("-{2,}")
-)
-
-// -----------------------------------------------------------------------------
-// 模型
-// -----------------------------------------------------------------------------
-
-// Tag 博客标签
+// Tag 博客标签实体
 type Tag struct {
-	ID        int64          `gorm:"primaryKey;autoIncrement" json:"id"`
-	Name      string         `gorm:"column:name;type:varchar(64);not null;uniqueIndex:uk_tags_name" json:"name"`
-	Slug      string         `gorm:"column:slug;type:varchar(80);not null;uniqueIndex:uk_tags_slug" json:"slug"`
-	Color     string         `gorm:"column:color;type:varchar(16)" json:"color"`
-	Sort      int            `gorm:"column:sort;not null;default:0" json:"sort"`
-	CreatedAt time.Time      `gorm:"column:created_at" json:"created_at"`
-	UpdatedAt time.Time      `gorm:"column:updated_at" json:"updated_at"`
-	DeletedAt gorm.DeletedAt `gorm:"index" json:"-"`
-
-	// PostCount 关联文章数量，非数据库字段，由 CountPosts 填充
-	PostCount int64 `gorm:"-" json:"post_count"`
+	ID           uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
+	Name         string    `gorm:"size:64;uniqueIndex;not null" json:"name"`
+	Slug         string    `gorm:"size:80;uniqueIndex;not null" json:"slug"`
+	Description  string    `gorm:"size:255" json:"description"`
+	Color        string    `gorm:"size:16" json:"color"`
+	ArticleCount int64     `gorm:"-"` json:"article_count"
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
 }
 
 // TableName 指定表名
-func (Tag) TableName() string { return TableTag }
-
-// Validate 校验标签字段合法性
-func (t *Tag) Validate() error {
-	if t == nil {
-		return ErrInvalidTag
-	}
-
-	name := strings.TrimSpace(t.Name)
-	if name == "" {
-		return fmt.Errorf("%w: name is required", ErrInvalidTag)
-	}
-	if len([]rune(name)) > TagNameMaxLen {
-		return fmt.Errorf("%w: name length exceeds %d", ErrInvalidTag, TagNameMaxLen)
-	}
-
-	slug := strings.TrimSpace(t.Slug)
-	if slug != "" && len([]rune(slug)) > TagSlugMaxLen {
-		return fmt.Errorf("%w: slug length exceeds %d", ErrInvalidTag, TagSlugMaxLen)
-	}
-
-	if len([]rune(strings.TrimSpace(t.Color))) > TagColorMaxLen {
-		return fmt.Errorf("%w: color length exceeds %d", ErrInvalidTag, TagColorMaxLen)
-	}
-
-	return nil
+func (Tag) TableName() string {
+	return "tags"
 }
 
-// TagQuery 标签列表查询条件
-type TagQuery struct {
-	Keyword  string `json:"keyword"`
-	Page     int    `json:"page"`
-	PageSize int    `json:"page_size"`
-	OrderBy  string `json:"order_by"`
+// ArticleTag 文章与标签的多对多关联表
+type ArticleTag struct {
+	ID        uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
+	ArticleID uint64    `gorm:"index:idx_article_tag,unique;not null" json:"article_id"`
+	TagID     uint64    `gorm:"index:idx_article_tag,unique;not null" json:"tag_id"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
-// Normalize 补全分页参数，避免非法值
-func (q *TagQuery) Normalize() {
-	if q == nil {
-		return
-	}
-	if q.Page < 1 {
-		q.Page = 1
-	}
-	if q.PageSize < 1 {
-		q.PageSize = DefaultTagPageSize
-	}
-	if q.PageSize > MaxTagPageSize {
-		q.PageSize = MaxTagPageSize
-	}
-}
-
-// -----------------------------------------------------------------------------
-// DAO
-// -----------------------------------------------------------------------------
-
-// TagDAO 标签数据访问对象
-type TagDAO struct {
-	db *gorm.DB
-}
-
-// NewTagDAO 创建标签 DAO
-func NewTagDAO(db *gorm.DB) *TagDAO {
-	return &TagDAO{db: db}
+// TableName 指定表名
+func (ArticleTag) TableName() string {
+	return "article_tags"
 }
 
 var (
-	tagDAOMu     sync.RWMutex
-	tagDAOShared *TagDAO
+	// ErrTagNotFound 标签不存在
+	ErrTagNotFound = errors.New("tag not found")
+	// ErrTagExists 标签名称已存在
+	ErrTagExists = errors.New("tag already exists")
+	// ErrTagEmptyName 标签名称为空
+	ErrTagEmptyName = errors.New("tag name is empty")
 )
 
-// InitTagDAO 初始化全局共享的 TagDAO（幂等，重复调用返回首个实例）
-func InitTagDAO(db *gorm.DB) *TagDAO {
-	tagDAOMu.Lock()
-	defer tagDAOMu.Unlock()
-	if tagDAOShared == nil {
-		tagDAOShared = NewTagDAO(db)
-	}
-	return tagDAOShared
+// tagDB 标签模块使用的 gorm 实例
+var tagDB *gorm.DB
+
+// InitTagDB 注入 gorm 数据库实例（由 main 或 db 初始化模块调用）
+func InitTagDB(db *gorm.DB) {
+	tagDB = db
 }
 
-// TagDAOInstance 获取全局 TagDAO，未初始化时返回 nil
-func TagDAOInstance() *TagDAO {
-	tagDAOMu.RLock()
-	defer tagDAOMu.RUnlock()
-	return tagDAOShared
+// TagDB 返回当前 dao 层使用的 gorm 实例
+func TagDB() *gorm.DB {
+	return tagDB
 }
 
-// ResetTagDAO 重置全局实例（主要供测试使用）
-func ResetTagDAO() {
-	tagDAOMu.Lock()
-	defer tagDAOMu.Unlock()
-	tagDAOShared = nil
+// AutoMigrateTag 自动迁移标签相关表结构
+func AutoMigrateTag() error {
+	db, err := ensureTagDB()
+	if err != nil {
+		return err
+	}
+	return db.AutoMigrate(&Tag{}, &ArticleTag{})
 }
 
-// DB 暴露底层连接，便于与其它 DAO 复用事务
-func (d *TagDAO) DB() *gorm.DB {
-	if d == nil {
-		return nil
+// ensureTagDB 校验数据库是否已初始化
+func ensureTagDB() (*gorm.DB, error) {
+	if tagDB == nil {
+		return nil, errors.New("dao: tag database not initialized, please call InitTagDB first")
 	}
-	return d.db
+	return tagDB, nil
 }
 
-// AutoMigrate 自动迁移标签表结构
-func (d *TagDAO) AutoMigrate() error {
-	if d == nil || d.db == nil {
-		return ErrNilDB
-	}
-	if err := d.db.AutoMigrate(&Tag{}); err != nil {
-		return fmt.Errorf("dao: automigrate tag failed: %w", err)
-	}
-	return nil
-}
-
-// Ping 检查数据库连通性
-func (d *TagDAO) Ping(ctx context.Context) error {
-	if d == nil || d.db == nil {
-		return ErrNilDB
-	}
-	ctx = withContext(ctx)
-	if err := d.db.WithContext(ctx).Exec("SELECT 1").Error; err != nil {
-		return fmt.Errorf("dao: ping tag db failed: %w", err)
-	}
-	return nil
-}
-
-// -----------------------------------------------------------------------------
-// 查询
-// -----------------------------------------------------------------------------
-
-// List 分页查询标签
-func (d *TagDAO) List(ctx context.Context, q TagQuery) ([]Tag, int64, error) {
-	if d == nil || d.db == nil {
-		return nil, 0, ErrNilDB
-	}
-	ctx = withContext(ctx)
-
-	query := q
-	query.Normalize()
-
-	base := d.db.WithContext(ctx).Model(&Tag{})
-
-	keyword := strings.TrimSpace(query.Keyword)
-	if keyword != "" {
-		like := "%" + escapeLikeKeyword(keyword) + "%"
-		base = base.Where("name LIKE ? ESCAPE '\\' OR slug LIKE ? ESCAPE '\\'", like, like)
-	}
-
-	var total int64
-	if err := base.Count(&total).Error; err != nil {
-		return nil, 0, fmt.Errorf("dao: count tags failed: %w", err)
-	}
-
-	if total == 0 {
-		return []Tag{}, 0, nil
-	}
-
-	items := make([]Tag, 0, query.PageSize)
-	if err := base.
-		Order(safeOrderClause(query.OrderBy)).
-		Offset((query.Page - 1) * query.PageSize).
-		Limit(query.PageSize).
-		Find(&items).Error; err != nil {
-		return nil, 0, fmt.Errorf("dao: list tags failed: %w", err)
-	}
-
-	return items, total, nil
-}
-
-// ListAll 查询全部标签（用于前端下拉、标签云）
-func (d *TagDAO) ListAll(ctx context.Context) ([]Tag, error) {
-	if d == nil || d.db == nil {
-		return nil, ErrNilDB
-	}
-	ctx = withContext(ctx)
-
-	items := make([]Tag, 0)
-	if err := d.db.WithContext(ctx).
-		Order("sort asc, id asc").
-		Find(&items).Error; err != nil {
-		return nil, fmt.Errorf("dao: list all tags failed: %w", err)
-	}
-	return items, nil
-}
-
-// ListByIDs 按 ID 集合查询标签，返回顺序与入参一致
-func (d *TagDAO) ListByIDs(ctx context.Context, ids []int64) ([]Tag, error) {
-	if d == nil || d.db == nil {
-		return nil, ErrNilDB
-	}
-	ctx = withContext(ctx)
-
-	ids = normalizeIDs(ids)
-	if len(ids) == 0 {
-		return []Tag{}, nil
-	}
-
-	items := make([]Tag, 0, len(ids))
-	if err := d.db.WithContext(ctx).
-		Where("id IN ?", ids).
-		Order("sort asc, id asc").
-		Find(&items).Error; err != nil {
-		return nil, fmt.Errorf("dao: list tags by ids failed: %w", err)
-	}
-	return items, nil
-}
-
-// GetByID 按主键查询标签
-func (d *TagDAO) GetByID(ctx context.Context, id int64) (*Tag, error) {
-	if d == nil || d.db == nil {
-		return nil, ErrNilDB
-	}
-	if id <= 0 {
-		return nil, fmt.Errorf("%w: invalid id %d", ErrInvalidTag, id)
-	}
-	ctx = withContext(ctx)
-
-	var tag Tag
-	if err := d.db.WithContext(ctx).Where("id = ?", id).First(&tag).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, ErrTagNotFound
+// SlugifyTagName 将标签名转换为 URL 友好的 slug
+func SlugifyTagName(name string) string {
+	var b strings.Builder
+	lastDash := false
+	for _, r := range strings.ToLower(strings.TrimSpace(name)) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+			lastDash = false
+			continue
 		}
-		return nil, fmt.Errorf("dao: get tag by id failed: %w", err)
+		if !lastDash {
+			b.WriteRune('-')
+			lastDash = true
+		}
 	}
-	return &tag, nil
-}
-
-// GetBySlug 按 slug 查询标签
-func (d *TagDAO) GetBySlug(ctx context.Context, slug string) (*Tag, error) {
-	if d == nil || d.db == nil {
-		return nil, ErrNilDB
-	}
-	slug = strings.TrimSpace(slug)
+	slug := strings.Trim(b.String(), "-")
 	if slug == "" {
-		return nil, fmt.Errorf("%w: slug is required", ErrInvalidTag)
+		slug = "tag"
 	}
-	ctx = withContext(ctx)
+	return slug
+}
 
+// uniqueTagSlug 生成唯一的 slug，excludeID 用于更新时排除自身
+func uniqueTagSlug(db *gorm.DB, name string, excludeID uint64) (string, error) {
+	base := SlugifyTagName(name)
+	slug := base
+	for i := 1; ; i++ {
+		var count int64
+		q := db.Model(&Tag{}).Where("slug = ?", slug)
+		if excludeID > 0 {
+			q = q.Where("id <> ?", excludeID)
+		}
+		if err := q.Count(&count).Error; err != nil {
+			return "", err
+		}
+		if count == 0 {
+			return slug, nil
+		}
+		slug = fmt.Sprintf("%s-%d", base, i)
+	}
+}
+
+// CreateTag 新增标签
+func CreateTag(tag *Tag) error {
+	db, err := ensureTagDB()
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(tag.Name) == "" {
+		return ErrTagEmptyName
+	}
+	tag.Name = strings.TrimSpace(tag.Name)
+
+	var count int64
+	if err := db.Model(&Tag{}).Where("name = ?", tag.Name).Count(&count).Error; err != nil {
+		return err
+	}
+	if count > 0 {
+		return ErrTagExists
+	}
+
+	if tag.Slug == "" {
+		slug, err := uniqueTagSlug(db, tag.Name, 0)
+		if err != nil {
+			return err
+		}
+		tag.Slug = slug
+	}
+
+	now := time.Now()
+	tag.CreatedAt = now
+	tag.UpdatedAt = now
+	return db.Create(tag).Error
+}
+
+// UpdateTag 更新标签
+func UpdateTag(tag *Tag) error {
+	db, err := ensureTagDB()
+	if err != nil {
+		return err
+	}
+	if tag.ID == 0 {
+		return ErrTagNotFound
+	}
+	if strings.TrimSpace(tag.Name) == "" {
+		return ErrTagEmptyName
+	}
+	tag.Name = strings.TrimSpace(tag.Name)
+
+	var count int64
+	if err := db.Model(&Tag{}).Where("name = ? AND id <> ?", tag.Name, tag.ID).Count(&count).Error; err != nil {
+		return err
+	}
+	if count > 0 {
+		return ErrTagExists
+	}
+
+	slug := tag.Slug
+	if slug == "" {
+		slug, err = uniqueTagSlug(db, tag.Name, tag.ID)
+		if err != nil {
+			return err
+		}
+	}
+
+	tag.Slug = slug
+	tag.UpdatedAt = time.Now()
+
+	res := db.Model(&Tag{}).Where("id = ?", tag.ID).Updates(map[string]interface{}{
+		"name":        tag.Name,
+		"slug":        tag.Slug,
+		"description": tag.Description,
+		"color":       tag.Color,
+		"updated_at":  tag.UpdatedAt,
+	})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return ErrTagNotFound
+	}
+	return nil
+}
+
+// DeleteTag 删除标签，同时清理文章关联关系
+func DeleteTag(id uint64) error {
+	db, err := ensureTagDB()
+	if err != nil {
+		return err
+	}
+	return db.Transaction(func(tx *gorm.DB) error {
+		var count int64
+		if err := tx.Model(&Tag{}).Where("id = ?", id).Count(&count).Error; err != nil {
+			return err
+		}
+		if count == 0 {
+			return ErrTagNotFound
+		}
+		if err := tx.Where("tag_id = ?", id).Delete(&ArticleTag{}).Error; err != nil {
+			return err
+		}
+		return tx.Delete(&Tag{}, id).Error
+	})
+}
+
+// GetTagByID 按 ID 查询标签
+func GetTagByID(id uint64) (*Tag, error) {
+	db, err := ensureTagDB()
+	if err != nil {
+		return nil, err
+	}
 	var tag Tag
-	if err := d.db.WithContext(ctx).Where("slug = ?", slug).First(&tag).Error; err != nil {
+	if err := db.First(&tag, id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrTagNotFound
 		}
-		return nil, fmt.Errorf("dao: get tag by slug failed: %w", err)
+		return nil, err
 	}
 	return &tag, nil
 }
 
-// GetByName 按名称精确查询标签
-func (d *TagDAO) GetByName(ctx context.Context, name string) (*Tag, error) {
-	if d == nil || d.db == nil {
-		return nil, ErrNilDB
+// GetTagBySlug 按 slug 查询标签
+func GetTagBySlug(slug string) (*Tag, error) {
+	db, err := ensureTagDB()
+	if err != nil {
+		return nil, err
 	}
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return nil, fmt.Errorf("%w: name is required", ErrInvalidTag)
-	}
-	ctx = withContext(ctx)
-
 	var tag Tag
-	if err := d.db.WithContext(ctx).Where("name = ?", name).First(&tag).Error; err != nil {
+	if err := db.Where("slug = ?", slug).First(&tag).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrTagNotFound
 		}
-		return nil, fmt.Errorf("dao: get tag by name failed: %w", err)
+		return nil, err
 	}
 	return &tag, nil
 }
 
-// Count 统计标签总数
-func (d *TagDAO) Count(ctx context.Context) (int64, error) {
-	if d == nil || d.db == nil {
-		return 0, ErrNilDB
+// ListTags 分页查询标签，keyword 为空时返回全部
+func ListTags(keyword string, page, pageSize int) ([]Tag, int64, error) {
+	db, err := ensureTagDB()
+	if err != nil {
+		return nil, 0, err
 	}
-	ctx = withContext(ctx)
+	if page <= 0 {
+		page = 1
+	}
+	if pageSize <= 0 || pageSize > 100 {
+		pageSize = 20
+	}
+
+	buildQuery := func() *gorm.DB {
+		q := db.Model(&Tag{})
+		if kw := strings.TrimSpace(keyword); kw != "" {
+			like := "%" + kw + "%"
+			q = q.Where("name LIKE ? OR slug LIKE ?", like, like)
+		}
+		return q
+	}
 
 	var total int64
-	if err := d.db.WithContext(ctx).Model(&Tag{}).Count(&total).Error; err != nil {
-		return 0, fmt.Errorf("dao: count tags failed: %w", err)
+	if err := buildQuery().Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+
+	var tags []Tag
+	if err := buildQuery().
+		Order("id DESC").
+		Offset((page - 1) * pageSize).
+		Limit(pageSize).
+		Find(&tags).Error; err != nil {
+		return nil, 0, err
+	}
+
+	if err := attachTagArticleCount(db, tags); err != nil {
+		return nil, 0, err
+	}
+	return tags, total, nil
+}
+
+// CountTags 统计标签总数
+func CountTags() (int64, error) {
+	db, err := ensureTagDB()
+	if err != nil {
+		return 0, err
+	}
+	var total int64
+	if err := db.Model(&Tag{}).Count(&total).Error; err != nil {
+		return 0, err
 	}
 	return total, nil
 }
 
-// CountPosts 统计每个标签关联的文章数量，关联表不存在时返回空结果
-func (d *TagDAO) CountPosts(ctx context.Context, tagIDs []int64) (map[int64]int64, error) {
-	result := make(map[int64]int64)
-	if d == nil || d.db == nil {
-		return result, ErrNilDB
+// FindOrCreateTags 按名称批量查找标签，不存在则自动创建（用于文章保存时解析标签）
+func FindOrCreateTags(names []string) ([]Tag, error) {
+	db, err := ensureTagDB()
+	if err != nil {
+		return nil, err
 	}
 
-	ids := normalizeIDs(tagIDs)
-	if len(ids) == 0 {
-		return result, nil
-	}
-	ctx = withContext(ctx)
+	result := make([]Tag, 0, len(names))
+	seen := make(map[string]bool, len(names))
+	for _, raw := range names {
+		name := strings.TrimSpace(raw)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
 
-	type countRow struct {
-		TagID int64 `gorm:"column:tag_id"`
-		Cnt   int64 `gorm:"column:cnt"`
-	}
+		var tag Tag
+		err := db.Where("name = ?", name).First(&tag).Error
+		if err == nil {
+			result = append(result, tag)
+			continue
+		}
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, err
+		}
 
-	sql := fmt.Sprintf(
-		"SELECT tag_id, COUNT(*) AS cnt FROM %s WHERE tag_id IN (%s) GROUP BY tag_id",
-		TableArticleTag,
-		placeholders(len(ids)),
-	)
-
-	args := make([]interface{}, 0, len(ids))
-	for _, id := range ids {
-		args = append(args, id)
-	}
-
-	rows := make([]countRow, 0, len(ids))
-	if err := d.db.WithContext(ctx).Raw(sql, args...).Scan(&rows).Error; err != nil {
-		// 关联表尚未创建时不阻断主流程，仅返回空统计
-		return result, nil
-	}
-
-	for _, r := range rows {
-		result[r.TagID] = r.Cnt
+		slug, err := uniqueTagSlug(db, name, 0)
+		if err != nil {
+			return nil, err
+		}
+		now := time.Now()
+		tag = Tag{Name: name, Slug: slug, CreatedAt: now, UpdatedAt: now}
+		if err := db.Create(&tag).Error; err != nil {
+			return nil, err
+		}
+		result = append(result, tag)
 	}
 	return result, nil
 }
 
-// WithPostCount 为标签列表填充文章数量
-func (d *TagDAO) WithPostCount(ctx context.Context, tags []Tag) ([]Tag, error) {
-	if len(tags) == 0 {
-		return tags, nil
-	}
-
-	ids := make([]int64, 0, len(tags))
-	for _, t := range tags {
-		ids = append(ids, t.ID)
-	}
-
-	counts, err := d.CountPosts(ctx, ids)
+// ListTagsByArticleID 查询指定文章的标签列表
+func ListTagsByArticleID(articleID uint64) ([]Tag, error) {
+	db, err := ensureTagDB()
 	if err != nil {
-		return tags, err
+		return nil, err
 	}
-
-	for i := range tags {
-		tags[i].PostCount = counts[tags[i].ID]
+	var tags []Tag
+	if err := db.Table("tags").
+		Select("tags.*").
+		Joins("JOIN article_tags ON article_tags.tag_id = tags.id").
+		Where("article_tags.article_id = ?", articleID).
+		Order("tags.id ASC").
+		Scan(&tags).Error; err != nil {
+		return nil, err
+	}
+	if err := attachTagArticleCount(db, tags); err != nil {
+		return nil, err
 	}
 	return tags, nil
 }
 
-// -----------------------------------------------------------------------------
-// 写入
-// -----------------------------------------------------------------------------
-
-// Create 新建标签，slug 为空时自动生成，冲突时自动追加后缀
-func (d *TagDAO) Create(ctx context.Context, in *Tag) (*Tag, error) {
-	if d == nil || d.db == nil {
-		return nil, ErrNilDB
-	}
-	if in == nil {
-		return nil, fmt.Errorf("%w: tag payload is nil", ErrInvalidTag)
-	}
-	ctx = withContext(ctx)
-
-	tag := Tag{
-		Name:  strings.TrimSpace(in.Name),
-		Slug:  strings.TrimSpace(in.Slug),
-		Color: strings.TrimSpace(in.Color),
-		Sort:  in.Sort,
-	}
-
-	if tag.Slug == "" {
-		tag.Slug = SlugifyTag(tag.Name)
-	}
-	if err := tag.Validate(); err != nil {
-		return nil, err
-	}
-
-	nameExists, err := d.nameExists(ctx, tag.Name, 0)
+// SyncArticleTags 重建文章与标签的关联关系
+func SyncArticleTags(articleID uint64, tagIDs []uint64) error {
+	db, err := ensureTagDB()
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if nameExists {
-		return nil, fmt.Errorf("%w: name %q", ErrTagDuplicated, tag.Name)
-	}
-
-	slug, err := d.ensureUniqueSlug(ctx, tag.Slug, 0)
-	if err != nil {
-		return nil, err
-	}
-	tag.Slug = slug
-
-	if err := d.db.WithContext(ctx).Create(&tag).Error; err != nil {
-		if isDuplicateKeyError(err) {
-			return nil, ErrTagDuplicated
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("article_id = ?", articleID).Delete(&ArticleTag{}).Error; err != nil {
+			return err
 		}
-		return nil, fmt.Errorf("dao: create tag failed: %w", err)
-	}
-
-	return &tag, nil
+		if len(tagIDs) == 0 {
+			return nil
+		}
+		relations := make([]ArticleTag, 0, len(tagIDs))
+		now := time.Now()
+		for _, id := range tagIDs {
+			if id == 0 {
+				continue
+			}
+			relations = append(relations, ArticleTag{ArticleID: articleID, TagID: id, CreatedAt: now})
+		}
+		if len(relations) == 0 {
+			return nil
+		}
+		return tx.CreateInBatches(relations, 100).Error
+	})
 }
 
-// Update 更新标签，仅覆盖入参中非空字段
-func (d *TagDAO) Update(ctx context.Context, id int64, in *Tag) (*Tag, error) {
-	if d == nil || d.db == nil {
-		return nil, ErrNilDB
+// attachTagArticleCount 批量填充标签下的文章数量
+func attachTagArticleCount(db *gorm.DB, tags []Tag) error {
+	if len(tags) == 0 {
+		return nil
 	}
-	if id <= 0 || in == nil {
-		return nil, fmt.Errorf("%w: invalid update payload", ErrInvalidTag)
-	}
-	ctx = withContext(ctx)
-
-	existing, err := d.GetByID(ctx, id)
-	if err != nil {
-		return nil, err
+	ids := make([]uint64, 0, len(tags))
+	for i := range tags {
+		ids = append(ids, tags[i].ID)
 	}
 
-	updated := *existing
-	if name := strings.TrimSpace(in.Name); name != "" {
-		updated.Name = name
+	type countRow struct {
+		TagID uint64 `gorm:"column:tag_id"`
+		Total int64  `gorm:"column:total"`
 	}
-	if slug := strings.TrimSpace(in.Slug); slug != "" {
-		updated.Slug = slug
-	}
-	if color := strings.TrimSpace(in.Color); color != "" {
-		updated.Color = color
-	}
-	updated.Sort = in.Sort
-
-	if updated.Slug == "" {
-		updated.Slug = SlugifyTag(updated.Name)
-	}
-	if err := updated.Validate(); err != nil {
-		return nil, err
-	}
-
-	nameExists, err := d.nameExists(ctx, updated.Name, id)
-	if err != nil {
-		return nil, err
-	}
-	if nameExists {
-		return nil, fmt.Errorf("%w: name %q", ErrTagDuplicated, updated.Name)
-	}
-
-	slug, err := d.ensureUniqueSlug(ctx, updated.Slug, id)
-	if err != nil {
-		return nil, err
-	}
-	updated.Slug = slug
-
-	updated.ID = id
-	if err := d.db.WithContext(ctx).
-		Model(&Tag{}).
-		Where("id = ?", id).
-		Updates(map[string]interface{}{
-			"name":  updated.Name,
-			"slug":  updated.Slug,
-			"color": updated.Color,
-			"sort":  updated.Sort,
-		}).Error; err != nil {
-		if isDuplicateKeyError(err) {
-			return nil, ErrTagDuplicated
-		}
-		return nil, fmt.Errorf("dao: update tag failed: %w", err)
-	}
-
-	return d.GetByID(ctx, id)
-}
-
-// FindOrCreateByName 按名称查找标签，不存在则创建
-func (d *TagDAO) FindOrCreateByName(ctx context.Context, name string) (*Tag, error) {
-	tag, err := d.GetByName(ctx, name)
-	if err == nil {
-		return tag, nil
-	}
-	if !errors.Is(err, ErrTagNotFound) {
-		return nil, err
-	}
-	return d.Create(ctx, &Tag{Name: name})
-}
-
-// ResolveNames 批量解析标签名称，返回去重后的标签集合
-func (d *TagDAO) ResolveNames(ctx context.Context, names []string) ([]Tag, error) {
-	if d == nil || d.db == nil {
-		return nil, ErrNilDB
-	}
-	ctx = withContext(ctx)
-
-	seen := make(map[string]struct{})
-	unique := make([]string, 0, len(names))
-	for _, raw := range names {
-		name := strings.TrimSpace(raw)
-		if name == "" {
-			continue
-		}
-		if _, ok := seen[name]; ok {
-			continue
-		}
-		seen[name] = struct{}{}
-		unique = append(unique, name)
-	}
-
-	result := make([]Tag, 0, len(unique))
-	for _, name := range unique {
-		tag, err := d.FindOrCreateByName(ctx, name)
-		if err != nil {
-			return nil, fmt.Errorf("dao: resolve tag %q failed: %w", name, err)
-		}
-		result = append(result, *tag)
-	}
-	return result, nil
-}
-
-// Delete 删除标签（软删除）
-func (d *TagDAO) Delete(ctx context.Context, id int64) error {
-	if d == nil || d.db == nil {
-		return ErrNilDB
-	}
-	if id <= 0 {
-		return fmt.Errorf("%w: invalid id %d", ErrInvalidTag, id)
-	}
-	ctx = withContext(ctx)
-
-	if _, err := d.GetByID(ctx, id); err != nil {
+	var rows []countRow
+	if err := db.Table("article_tags").
+		Select("tag_id, COUNT(*) AS total").
+		Where("tag_id IN ?", ids).
+		Group("tag_id").
+		Scan(&rows).Error; err != nil {
 		return err
 	}
 
-	if err := d.db.WithContext(ctx).Delete(&Tag{}, id).Error; err != nil {
-		return fmt.Errorf("dao: delete tag failed: %w", err)
+	countMap := make(map[uint64]int64, len(rows))
+	for _, r := range rows {
+		countMap[r.TagID] = r.Total
+	}
+	for i := range tags {
+		tags[i].ArticleCount = countMap[tags[i].ID]
 	}
 	return nil
-}
-
-// BatchDelete 批量删除标签，返回实际删除条数
-func (d *TagDAO) BatchDelete(ctx context.Context, ids []int64) (int64, error) {
-	if d == nil || d.db == nil {
-		return 0, ErrNilDB
-	}
-	ctx = withContext(ctx)
-
-	ids = normalizeIDs(ids)
-	if len(ids) == 0 {
-		return 0, nil
-	}
-
-	res := d.db.WithContext(ctx).Where("id IN ?", ids).Delete(&Tag{})
-	if res.Error != nil {
-		return 0, fmt.Errorf("dao: batch delete tags failed: %w", res.Error)
-	}
-	return res.RowsAffected, nil
-}
-
-// -----------------------------------------------------------------------------
-// 内部工具
-// -----------------------------------------------------------------------------
-
-// SlugifyTag 将标签名称转换为 URL 友好的 slug
-func SlugifyTag(name string) string {
-	s := strings.ToLower(strings.TrimSpace(name))
-	if s == "" {
-		return "tag"
-	}
-	s = tagNonSlugRe.ReplaceAllString(s, "-")
-	s = tagMultiDashRe.ReplaceAllString(s, "-")
-	s = strings.Trim(s, "-")
-	if s == "" {
-		return "tag"
-	}
-	return truncateRunes(s, TagSlugMaxLen)
-}
-
-func (d *TagDAO) nameExists(ctx context.Context, name string, excludeID int64) (bool, error) {
-	if d == nil || d.db == nil {
-		return false, ErrNilDB
-	}
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return false, nil
-	}
-
-	tx := d.db.WithContext(ctx).Model(&Tag{}).Unscoped().Where("name = ?", name)
-	if excludeID > 0 {
-		tx = tx.Where("id <> ?", excludeID)
-	}
-
-	var total int64
-	if err := tx.Count(&total).Error; err != nil {
-		return false, fmt.Errorf("dao: check tag name failed: %w", err)
-	}
-	return total > 0, nil
-}
-
-func (d *TagDAO) slugExists(ctx context.Context, slug string, excludeID int64) (bool, error) {
-	if d == nil || d.db == nil {
-		return false, ErrNilDB
-	}
-	if strings.TrimSpace(slug) == "" {
-		return false, nil
-	}
-
-	tx := d.db.WithContext(ctx).Model(&Tag{}).Unscoped().Where("slug = ?", slug)
-	if excludeID > 0 {
-		tx = tx.Where("id <> ?", excludeID)
-	}
-
-	var total int64
-	if err := tx.Count(&total).Error; err != nil {
-		return false, fmt.Errorf("dao: check tag slug failed: %w", err)
-	}
-	return total > 0, nil
-}
-
-func (d *TagDAO) ensureUniqueSlug(ctx context.Context, base string, excludeID int64) (string, error) {
-	slug := strings.TrimSpace(base)
-	if slug == "" {
-		slug = "tag"
-	}
-	slug = truncateRunes(slug, TagSlugMaxLen)
-
-	exists, err := d.slugExists(ctx, slug, excludeID)
-	if err != nil {
-		return "", err
-	}
-	if !exists {
-		return slug, nil
-	}
-
-	for i := 2; i <= slugSuffixMaxRetry; i++ {
-		candidate := truncateRunes(fmt.Sprintf("%s-%d", slug, i), TagSlugMaxLen)
-		exists, err := d.slugExists(ctx, candidate, excludeID)
-		if err != nil {
-			return "", err
-		}
-		if !exists {
-			return candidate, nil
-		}
-	}
-	return "", ErrTagDuplicated
-}
-
-func safeOrderClause(order string) string {
-	switch strings.ToLower(strings.TrimSpace(order)) {
-	case "name", "name asc":
-		return "name asc"
-	case "name desc":
-		return "name desc"
-	case "created_at", "created_at asc":
-		return "created_at asc"
-	case "created_at desc":
-		return "created_at desc"
-	case "id asc":
-		return "id asc"
-	case "id desc":
-		return "id desc"
-	case "sort asc":
-		return "sort asc, id asc"
-	case "sort desc":
-		return "sort desc, id desc"
-	default:
-		return "id desc"
-	}
-}
-
-func normalizeIDs(ids []int64) []int64 {
-	if len(ids) == 0 {
-		return nil
-	}
-	seen := make(map[int64]struct{}, len(ids))
-	result := make([]int64, 0, len(ids))
-	for _, id := range ids {
-		if id <= 0 {
-			continue
-		}
-		if _, ok := seen[id]; ok {
-			continue
-		}
-		seen[id] = struct{}{}
-		result = append(result, id)
-	}
-	return result
-}
-
-func placeholders(n int) string {
-	if n <= 0 {
-		return ""
-	}
-	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
-}
-
-func truncateRunes(s string, max int) string {
-	r := []rune(s)
-	if max <= 0 || len(r) <= max {
-		return s
-	}
-	return string(r[:max])
-}
-
-func escapeLikeKeyword(s string) string {
-	var b strings.Builder
-	b.Grow(len(s) + 4)
-	for _, r := range s {
-		switch r {
-		case '\\\', '%', '_':
-			b.WriteRune('\\')
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
-}
-
-func isDuplicateKeyError(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "unique constraint failed") ||
-		strings.Contains(msg, "duplicate entry") ||
-		strings.Contains(msg, "duplicate key value")
-}
-
-func withContext(ctx context.Context) context.Context {
-	if ctx == nil {
-		return context.Background()
-	}
-	return ctx
 }

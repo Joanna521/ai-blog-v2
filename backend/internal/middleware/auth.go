@@ -7,425 +7,356 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"os"
-	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
+// ---------------------------------------------------------------------------
+// 常量定义
+// ---------------------------------------------------------------------------
+
 const (
-	// HeaderAuthorization 标准认证头，形如 "Bearer <token>"。
+	// HeaderAuthorization HTTP 认证头名称
 	HeaderAuthorization = "Authorization"
-	// HeaderToken 自定义认证头，便于前端直接携带裸 token。
-	HeaderToken = "X-Token"
-	// CookieTokenName 浏览器端保存登录态的 Cookie 名。
-	CookieTokenName = "token"
-	// BearerPrefix OAuth2 风格的 token 前缀。
+	// BearerPrefix Bearer Token 前缀
 	BearerPrefix = "Bearer "
-
-	// tokenSecretEnvKey 签名密钥环境变量。
-	tokenSecretEnvKey = "JWT_SECRET"
-	// tokenTTLEnvKey token 有效期（秒）环境变量。
-	tokenTTLEnvKey = "JWT_TTL"
-	// defaultTokenSecret 未配置环境变量时使用的兜底密钥。
-	defaultTokenSecret = "ai-blog-v2-default-secret-change-me"
-	// defaultTokenTTL 默认有效期 7 天。
-	defaultTokenTTL = 7 * 24 * time.Hour
-
-	// RoleAdmin 管理员，可管理所有文章与评论。
-	RoleAdmin = "admin"
-	// RoleAuthor 作者，可发布与管理自己的文章。
-	RoleAuthor = "author"
-	// RoleUser 普通用户，可评论、收藏。
-	RoleUser = "user"
+	// QueryTokenKey 允许通过 URL query 传递令牌（用于 SSE / 图片等场景）
+	QueryTokenKey = "token"
+	// CookieTokenKey 允许通过 Cookie 传递令牌
+	CookieTokenKey = "token"
+	// DefaultTokenTTL 默认令牌有效期（72 小时）
+	DefaultTokenTTL = 72 * time.Hour
 )
+
+// 角色常量
+const (
+	RoleAdmin  = "admin"
+	RoleAuthor = "author"
+	RoleReader = "reader"
+)
+
+// ---------------------------------------------------------------------------
+// 错误定义
+// ---------------------------------------------------------------------------
 
 var (
-	// ErrTokenMissing 请求未携带任何登录凭证。
-	ErrTokenMissing = errors.New("未登录，请先登录")
-	// ErrTokenInvalid token 缺失字段或签名不匹配。
-	ErrTokenInvalid = errors.New("登录凭证无效")
-	// ErrTokenExpired token 已超过有效期。
-	ErrTokenExpired = errors.New("登录已过期，请重新登录")
-	// ErrRoleDenied 已登录但角色不满足要求。
-	ErrRoleDenied = errors.New("权限不足")
+	// ErrTokenMissing 未携带令牌
+	ErrTokenMissing = errors.New("未提供认证令牌，请先登录")
+	// ErrTokenMalformed 令牌结构非法
+	ErrTokenMalformed = errors.New("认证令牌格式错误")
+	// ErrTokenInvalid 签名校验失败
+	ErrTokenInvalid = errors.New("认证令牌签名无效")
+	// ErrTokenExpired 令牌过期
+	ErrTokenExpired = errors.New("认证令牌已过期，请重新登录")
+	// ErrInsufficientRole 角色权限不足
+	ErrInsufficientRole = errors.New("当前账号权限不足")
 )
 
-// Claims 登录态载荷，序列化后参与签名。
+// ---------------------------------------------------------------------------
+// Claims：JWT 载荷
+// ---------------------------------------------------------------------------
+
+// Claims 是写入令牌的业务载荷
 type Claims struct {
-	UserID    uint   `json:"uid"`
+	UserID    uint   `json:"user_id"`
 	Username  string `json:"username"`
+	Nickname  string `json:"nickname,omitempty"`
 	Role      string `json:"role"`
 	IssuedAt  int64  `json:"iat"`
 	ExpiresAt int64  `json:"exp"`
 }
 
-// IsExpired 判断当前时间是否已经越过过期时间。
-func (c *Claims) IsExpired() bool {
-	if c == nil {
-		return true
+// contextKey 私有类型，避免与其它包的 context key 冲突
+type contextKey string
+
+const claimsContextKey contextKey = "ai-blog-v2:claims"
+
+// ---------------------------------------------------------------------------
+// 签名密钥
+// ---------------------------------------------------------------------------
+
+var secret = []byte(loadSecret())
+
+func loadSecret() []byte {
+	if s := strings.TrimSpace(os.Getenv("JWT_SECRET")); s != "" {
+		return []byte(s)
 	}
-	return time.Now().Unix() >= c.ExpiresAt
+	return []byte("ai-blog-v2-dev-secret-change-me")
 }
 
-// AuthContext 注入到请求 context 中的登录信息。
-type AuthContext struct {
-	UserID   uint
-	Username string
-	Role     string
-	Claims   *Claims
-}
-
-type contextKey struct{}
-
-var authContextKey = contextKey{}
-
-var (
-	secretOnce   sync.Once
-	cachedSecret []byte
-	cachedTTL    time.Duration
-)
-
-// loadTokenConfig 只读取一次环境变量并缓存结果。
-func loadTokenConfig() {
-	secretOnce.Do(func() {
-		secret := strings.TrimSpace(os.Getenv(tokenSecretEnvKey))
-		if secret == "" {
-			secret = defaultTokenSecret
-		}
-		cachedSecret = []byte(secret)
-
-		ttl := defaultTokenTTL
-		if raw := strings.TrimSpace(os.Getenv(tokenTTLEnvKey)); raw != "" {
-			if seconds, err := strconv.Atoi(raw); err == nil && seconds > 0 {
-				ttl = time.Duration(seconds) * time.Second
-			}
-		}
-		cachedTTL = ttl
-	})
-}
-
-func tokenSecret() []byte {
-	loadTokenConfig()
-	if len(cachedSecret) == 0 {
-		return []byte(defaultTokenSecret)
+// SetSecret 覆盖签名密钥，建议在 main 启动前调用（也便于单元测试注入固定密钥）
+func SetSecret(s string) {
+	if strings.TrimSpace(s) == "" {
+		return
 	}
-	return cachedSecret
+	secret = []byte(s)
 }
 
-func tokenTTL() time.Duration {
-	loadTokenConfig()
-	if cachedTTL <= 0 {
-		return defaultTokenTTL
-	}
-	return cachedTTL
+// ---------------------------------------------------------------------------
+// 令牌生成 / 解析（HS256，仅依赖标准库）
+// ---------------------------------------------------------------------------
+
+// GenerateToken 使用默认有效期签发令牌
+func GenerateToken(userID uint, username, role string) (string, error) {
+	return GenerateTokenWithTTL(userID, username, role, DefaultTokenTTL)
 }
 
-// normalizeRole 归一化角色名，非法值统一降级为普通用户。
-func normalizeRole(role string) string {
-	switch strings.ToLower(strings.TrimSpace(role)) {
-	case RoleAdmin:
-		return RoleAdmin
-	case RoleAuthor:
-		return RoleAuthor
-	default:
-		return RoleUser
-	}
-}
-
-func hasRole(role string, roles []string) bool {
-	target := normalizeRole(role)
-	for _, item := range roles {
-		if normalizeRole(item) == target {
-			return true
-		}
-	}
-	return false
-}
-
-// sign 使用 HMAC-SHA256 对数据签名。
-func sign(data []byte) []byte {
-	mac := hmac.New(sha256.New, tokenSecret())
-	mac.Write(data)
-	return mac.Sum(nil)
-}
-
-// IssueToken 为指定用户签发登录 token。
-func IssueToken(userID uint, username, role string) (string, error) {
+// GenerateTokenWithTTL 指定有效期签发令牌
+func GenerateTokenWithTTL(userID uint, username, role string, ttl time.Duration) (string, error) {
 	if userID == 0 {
-		return "", errors.New("签发 token 失败：user id 不能为空")
+		return "", errors.New("userID 不能为空")
+	}
+	if strings.TrimSpace(role) == "" {
+		role = RoleReader
+	}
+	if ttl <= 0 {
+		ttl = DefaultTokenTTL
 	}
 
-	now := time.Now()
-	claims := &Claims{
+	now := time.Now().Unix()
+	claims := Claims{
 		UserID:    userID,
-		Username:  strings.TrimSpace(username),
-		Role:      normalizeRole(role),
-		IssuedAt:  now.Unix(),
-		ExpiresAt: now.Add(tokenTTL()).Unix(),
+		Username:  username,
+		Role:      role,
+		IssuedAt:  now,
+		ExpiresAt: now + int64(ttl.Seconds()),
 	}
 
+	header := base64URL([]byte(`{"alg":"HS256","typ":"JWT"}`))
 	payload, err := json.Marshal(claims)
 	if err != nil {
-		return "", fmt.Errorf("签发 token 失败：%w", err)
+		return "", err
 	}
 
-	body := base64.RawURLEncoding.EncodeToString(payload)
-	signature := base64.RawURLEncoding.EncodeToString(sign([]byte(body)))
-	return body + "." + signature, nil
+	signing := header + "." + base64URL(payload)
+	signature := base64URL(hmacSHA256([]byte(signing)))
+	return signing + "." + signature, nil
 }
 
-// ParseToken 校验 token 并还原 Claims，token 允许携带 Bearer 前缀。
-func ParseToken(raw string) (*Claims, error) {
+// ParseToken 解析并校验令牌，返回业务载荷
+func ParseToken(tokenString string) (*Claims, error) {
+	raw := strings.TrimSpace(tokenString)
+	raw = strings.TrimPrefix(raw, BearerPrefix)
 	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil, ErrTokenMissing
-	}
-	if len(raw) > len(BearerPrefix) && strings.EqualFold(raw[:len(BearerPrefix)], BearerPrefix) {
-		raw = strings.TrimSpace(raw[len(BearerPrefix):])
-	}
 	if raw == "" {
 		return nil, ErrTokenMissing
 	}
 
 	parts := strings.Split(raw, ".")
-	if len(parts) != 2 {
+	if len(parts) != 3 {
+		return nil, ErrTokenMalformed
+	}
+
+	signing := parts[0] + "." + parts[1]
+	expected := base64URL(hmacSHA256([]byte(signing)))
+	if !hmac.Equal([]byte(parts[2]), []byte(expected)) {
 		return nil, ErrTokenInvalid
 	}
 
-	payload, err := base64.RawURLEncoding.DecodeString(parts[0])
+	payload, err := base64URLDecode(parts[1])
 	if err != nil {
-		return nil, ErrTokenInvalid
-	}
-	signature, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return nil, ErrTokenInvalid
-	}
-	if !hmac.Equal(signature, sign([]byte(parts[0]))) {
-		return nil, ErrTokenInvalid
+		return nil, ErrTokenMalformed
 	}
 
-	claims := &Claims{}
-	if err := json.Unmarshal(payload, claims); err != nil {
-		return nil, ErrTokenInvalid
+	var claims Claims
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return nil, ErrTokenMalformed
 	}
 	if claims.UserID == 0 {
-		return nil, ErrTokenInvalid
+		return nil, ErrTokenMalformed
 	}
-	if claims.IsExpired() {
+	if claims.ExpiresAt <= time.Now().Unix() {
 		return nil, ErrTokenExpired
 	}
-	claims.Role = normalizeRole(claims.Role)
-	return claims, nil
+	return &claims, nil
 }
 
-// extractToken 依次从 Authorization、X-Token、Cookie 中提取 token。
+func base64URL(b []byte) string {
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func base64URLDecode(s string) ([]byte, error) {
+	return base64.RawURLEncoding.DecodeString(s)
+}
+
+func hmacSHA256(data []byte) []byte {
+	h := hmac.New(sha256.New, secret)
+	h.Write(data)
+	return h.Sum(nil)
+}
+
+// ---------------------------------------------------------------------------
+// 中间件
+// ---------------------------------------------------------------------------
+
+// Auth 强制登录中间件：校验失败直接返回 401 JSON
+type Middleware func(http.HandlerFunc) http.HandlerFunc
+
+// Auth 强制登录校验
+func Auth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodOptions {
+			next(w, r)
+			return
+		}
+
+		token := extractToken(r)
+		if token == "" {
+			writeJSONError(w, http.StatusUnauthorized, ErrTokenMissing.Error())
+			return
+		}
+
+		claims, err := ParseToken(token)
+		if err != nil {
+			writeJSONError(w, http.StatusUnauthorized, err.Error())
+			return
+		}
+
+		next(w, withClaims(r, claims))
+	}
+}
+
+// OptionalAuth 可选登录：有令牌则解析注入上下文，无令牌或令牌失效也放行
+func OptionalAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		token := extractToken(r)
+		if token == "" {
+			next(w, r)
+			return
+		}
+		if claims, err := ParseToken(token); err == nil {
+			next(w, withClaims(r, claims))
+			return
+		}
+		next(w, r)
+	}
+}
+
+// RequireRole 在登录基础上追加角色校验；admin 角色始终放行
+func RequireRole(roles []string, next http.HandlerFunc) http.HandlerFunc {
+	allowed := make(map[string]struct{}, len(roles))
+	for _, role := range roles {
+		allowed[strings.TrimSpace(role)] = struct{}{}
+	}
+
+	return Auth(func(w http.ResponseWriter, r *http.Request) {
+		claims, ok := ClaimsFromRequest(r)
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, ErrTokenMissing.Error())
+			return
+		}
+		if _, hit := allowed[claims.Role]; hit {
+			next(w, r)
+			return
+		}
+		if _, isSuper := allowed[RoleAdmin]; isSuper {
+			next(w, r)
+			return
+		}
+		writeJSONError(w, http.StatusForbidden, ErrInsufficientRole.Error())
+	})
+}
+
+// AdminOnly 仅管理员可访问
+func AdminOnly(next http.HandlerFunc) http.HandlerFunc {
+	return RequireRole([]string{RoleAdmin}, next)
+}
+
+// AuthorOnly 作者或管理员可访问（例如编辑 / 删除文章、发表评论）
+func AuthorOnly(next http.HandlerFunc) http.HandlerFunc {
+	return RequireRole([]string{RoleAdmin, RoleAuthor}, next)
+}
+
+// ---------------------------------------------------------------------------
+// 上下文读写辅助
+// ---------------------------------------------------------------------------
+
+func withClaims(r *http.Request, claims *Claims) *http.Request {
+	ctx := context.WithValue(r.Context(), claimsContextKey, claims)
+	return r.WithContext(ctx)
+}
+
+// ClaimsFromRequest 从请求上下文取出登录用户信息
+func ClaimsFromRequest(r *http.Request) (*Claims, bool) {
+	if r == nil {
+		return nil, false
+	}
+	claims, ok := r.Context().Value(claimsContextKey).(*Claims)
+	if !ok || claims == nil {
+		return nil, false
+	}
+	return claims, true
+}
+
+// MustClaims 取出登录用户信息，未登录时返回零值（调用前应先经过 Auth 中间件）
+func MustClaims(r *http.Request) *Claims {
+	claims, ok := ClaimsFromRequest(r)
+	if !ok {
+		return &Claims{}
+	}
+	return claims
+}
+
+// CurrentUserID 当前登录用户 ID，未登录返回 0
+func CurrentUserID(r *http.Request) uint {
+	claims, ok := ClaimsFromRequest(r)
+	if !ok {
+		return 0
+	}
+	return claims.UserID
+}
+
+// CurrentUsername 当前登录用户名，未登录返回空串
+func CurrentUsername(r *http.Request) string {
+	claims, ok := ClaimsFromRequest(r)
+	if !ok {
+		return ""
+	}
+	return claims.Username
+}
+
+// CurrentRole 当前登录用户角色，未登录返回空串
+func CurrentRole(r *http.Request) string {
+	claims, ok := ClaimsFromRequest(r)
+	if !ok {
+		return ""
+	}
+	return claims.Role
+}
+
+// ---------------------------------------------------------------------------
+// 内部工具
+// ---------------------------------------------------------------------------
+
+// extractToken 依次从 Authorization 头、query、cookie 中提取令牌
 func extractToken(r *http.Request) string {
 	if r == nil {
 		return ""
 	}
-	if v := strings.TrimSpace(r.Header.Get(HeaderAuthorization)); v != "" {
-		if len(v) > len(BearerPrefix) && strings.EqualFold(v[:len(BearerPrefix)], BearerPrefix) {
-			v = strings.TrimSpace(v[len(BearerPrefix):])
-		}
-		if v != "" {
-			return v
-		}
+
+	if auth := strings.TrimSpace(r.Header.Get(HeaderAuthorization)); auth != "" {
+		return strings.TrimSpace(strings.TrimPrefix(auth, BearerPrefix))
 	}
-	if v := strings.TrimSpace(r.Header.Get(HeaderToken)); v != "" {
-		return v
+	if q := strings.TrimSpace(r.URL.Query().Get(QueryTokenKey)); q != "" {
+		return q
 	}
-	if c, err := r.Cookie(CookieTokenName); err == nil {
+	if c, err := r.Cookie(CookieTokenKey); err == nil {
 		return strings.TrimSpace(c.Value)
 	}
 	return ""
 }
 
-// Auth 强制登录中间件：校验失败直接返回 401/403。
-func Auth(next http.HandlerFunc) http.HandlerFunc {
-	return AuthWithRoles(next)
-}
-
-// AuthWithRoles 强制登录并校验角色，roles 为空时只校验登录态。
-func AuthWithRoles(next http.HandlerFunc, roles ...string) http.HandlerFunc {
-	handler := next
-	if handler == nil {
-		handler = http.NotFound
-	}
-
-	return func(w http.ResponseWriter, r *http.Request) {
-		claims, err := ParseToken(extractToken(r))
-		if err != nil {
-			status := http.StatusUnauthorized
-			if errors.Is(err, ErrRoleDenied) {
-				status = http.StatusForbidden
-			}
-			writeJSONError(w, status, err.Error())
-			return
-		}
-		if len(roles) > 0 && !hasRole(claims.Role, roles) {
-			writeJSONError(w, http.StatusForbidden, ErrRoleDenied.Error())
-			return
-		}
-
-		ctx := context.WithValue(r.Context(), authContextKey, &AuthContext{
-			UserID:   claims.UserID,
-			Username: claims.Username,
-			Role:     claims.Role,
-			Claims:   claims,
-		})
-		handler(w, r.WithContext(ctx))
-	}
-}
-
-// OptionalAuth 可选登录中间件：解析成功注入登录态，失败也放行（游客模式）。
-func OptionalAuth(next http.HandlerFunc) http.HandlerFunc {
-	handler := next
-	if handler == nil {
-		handler = http.NotFound
-	}
-
-	return func(w http.ResponseWriter, r *http.Request) {
-		if claims, err := ParseToken(extractToken(r)); err == nil {
-			ctx := context.WithValue(r.Context(), authContextKey, &AuthContext{
-				UserID:   claims.UserID,
-				Username: claims.Username,
-				Role:     claims.Role,
-				Claims:   claims,
-			})
-			handler(w, r.WithContext(ctx))
-			return
-		}
-		handler(w, r)
-	}
-}
-
-// RequireRole 角色校验中间件构造器，例如 middleware.RequireRole("admin", "author")。
-func RequireRole(roles ...string) func(http.HandlerFunc) http.HandlerFunc {
-	return func(next http.HandlerFunc) http.HandlerFunc {
-		return AuthWithRoles(next, roles...)
-	}
-}
-
-// WithAuth 适配 http.Handler 形式的强制登录包装器。
-func WithAuth(h http.Handler) http.Handler {
-	if h == nil {
-		h = http.NotFoundHandler()
-	}
-	inner := Auth(h.ServeHTTP)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		inner(w, r)
-	})
-}
-
-// FromContext 从 context 中取出登录信息。
-func FromContext(ctx context.Context) (*AuthContext, bool) {
-	if ctx == nil {
-		return nil, false
-	}
-	auth, ok := ctx.Value(authContextKey).(*AuthContext)
-	if !ok || auth == nil {
-		return nil, false
-	}
-	return auth, true
-}
-
-// UserIDFromContext 取当前登录用户 ID，未登录返回 0。
-func UserIDFromContext(ctx context.Context) uint {
-	if auth, ok := FromContext(ctx); ok {
-		return auth.UserID
-	}
-	return 0
-}
-
-// UsernameFromContext 取当前登录用户名，未登录返回空串。
-func UsernameFromContext(ctx context.Context) string {
-	if auth, ok := FromContext(ctx); ok {
-		return auth.Username
-	}
-	return ""
-}
-
-// RoleFromContext 取当前登录用户角色，未登录返回空串。
-func RoleFromContext(ctx context.Context) string {
-	if auth, ok := FromContext(ctx); ok {
-		return auth.Role
-	}
-	return ""
-}
-
-// IsAdmin 判断当前请求是否为管理员。
-func IsAdmin(ctx context.Context) bool {
-	return RoleFromContext(ctx) == RoleAdmin
-}
-
-// CurrentUserID 便捷方法：直接从 *http.Request 取当前用户 ID。
-func CurrentUserID(r *http.Request) uint {
-	if r == nil {
-		return 0
-	}
-	return UserIDFromContext(r.Context())
-}
-
-// SetTokenCookie 将 token 写入 HttpOnly Cookie。
-func SetTokenCookie(w http.ResponseWriter, r *http.Request, token string) {
-	if w == nil {
-		return
-	}
-	secure := false
-	if r != nil {
-		secure = r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
-	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     CookieTokenName,
-		Value:    token,
-		Path:     "/",
-		HttpOnly: true,
-		Secure:   secure,
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   int(tokenTTL().Seconds()),
-	})
-}
-
-// ClearTokenCookie 退出登录时清除 Cookie。
-func ClearTokenCookie(w http.ResponseWriter, r *http.Request) {
-	if w == nil {
-		return
-	}
-	secure := false
-	if r != nil {
-		secure = r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
-	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     CookieTokenName,
-		Value:    "",
-		Path:     "/",
-		HttpOnly: true,
-		Secure:   secure,
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   -1,
-	})
-}
-
-// writeJSONError 统一输出 {"code":...,"message":...,"data":null} 结构。
+// writeJSONError 统一的 JSON 错误响应
 func writeJSONError(w http.ResponseWriter, status int, message string) {
-	if w == nil {
-		return
-	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
 
-	body, err := json.Marshal(map[string]interface{}{
+	body := map[string]interface{}{
 		"code":    status,
 		"message": message,
 		"data":    nil,
-	})
-	if err != nil {
-		return
 	}
-	_, _ = w.Write(body)
+	_ = json.NewEncoder(w).Encode(body)
 }

@@ -1,236 +1,296 @@
-import axios, { AxiosError, type AxiosInstance, type AxiosRequestConfig, type AxiosResponse } from 'axios'
-
 /**
- * 文章（Post）相关接口封装
- * 后端路由前缀：/api/posts
+ * 文章模块 API 封装（ai-blog-v2）
+ *
+ * 说明：
+ * 1. 本文件自带 axios 实例（baseURL = /api），可独立编译运行；
+ *    若后续新增 src/utils/request.ts 统一实例，只需替换本文件的 http 来源即可。
+ * 2. 所有方法的返回值即为后端响应体（拦截器已解包 response.data）。
+ * 3. 请求自动携带 Authorization: Bearer <token>，token 存放于 localStorage。
  */
+import axios, { type AxiosInstance, type AxiosRequestConfig } from "axios";
 
-export type PostStatus = 'draft' | 'published' | 'archived'
+/* ----------------------------- 类型定义 ----------------------------- */
 
-export type PostSortField = 'created_at' | 'updated_at' | 'published_at' | 'view_count'
+/** token 在 localStorage 中的键名 */
+export const TOKEN_KEY = "token";
 
-export type PostSortOrder = 'asc' | 'desc'
+/** 文章状态：草稿 / 已发布 */
+export type PostStatus = "draft" | "published";
 
+/** 标签 */
+export interface Tag {
+  id: number;
+  name: string;
+  slug?: string;
+  color?: string;
+  postCount?: number;
+}
+
+/** 作者 */
+export interface Author {
+  id: number;
+  username: string;
+  nickname?: string;
+  avatar?: string;
+}
+
+/** 文章 */
 export interface Post {
-  id: number
-  title: string
-  slug: string
+  id: number;
+  title: string;
+  slug?: string;
+  /** Markdown 摘要 */
+  summary?: string;
   /** Markdown 原文 */
-  content: string
-  /** 渲染后的 HTML（后端可选返回） */
-  contentHtml?: string
-  summary: string
-  cover?: string
-  author?: string
-  status: PostStatus
-  tags: string[]
-  viewCount: number
-  likeCount: number
-  commentCount: number
-  publishedAt?: string
-  createdAt?: string
-  updatedAt?: string
+  content: string;
+  cover?: string;
+  status: PostStatus;
+  viewCount: number;
+  commentCount: number;
+  authorId?: number;
+  author?: Author;
+  tags?: Tag[];
+  createdAt: string;
+  updatedAt?: string;
 }
 
-export interface PostPayload {
-  title: string
-  slug?: string
-  content: string
-  summary?: string
-  cover?: string
-  author?: string
-  status?: PostStatus
-  tags?: string[]
-}
-
+/** 文章列表查询参数 */
 export interface PostListQuery {
-  page?: number
-  pageSize?: number
-  keyword?: string
-  status?: PostStatus | ''
-  tag?: string
-  author?: string
-  sortBy?: PostSortField
-  order?: PostSortOrder
+  page?: number;
+  pageSize?: number;
+  keyword?: string;
+  tagId?: number;
+  status?: PostStatus;
+  sort?: "latest" | "hot";
 }
 
+/** 新建 / 更新文章的提交体 */
+export interface PostPayload {
+  title: string;
+  content: string;
+  summary?: string;
+  cover?: string;
+  status?: PostStatus;
+  tagIds?: number[];
+}
+
+/** 评论 */
+export interface Comment {
+  id: number;
+  postId: number;
+  parentId?: number;
+  nickname: string;
+  email?: string;
+  content: string;
+  createdAt: string;
+  children?: Comment[];
+}
+
+/** 发表评论的提交体 */
+export interface CommentPayload {
+  nickname: string;
+  email?: string;
+  content: string;
+  parentId?: number;
+}
+
+/** 通用分页结构 */
 export interface PageResult<T> {
-  list: T[]
-  total: number
-  page: number
-  pageSize: number
+  list: T[];
+  total: number;
+  page: number;
+  pageSize: number;
 }
 
-interface ApiEnvelope<T> {
-  code?: number
-  message?: string
-  data?: T
-}
+/* ----------------------------- HTTP 实例 ----------------------------- */
 
 const http: AxiosInstance = axios.create({
-  baseURL: import.meta.env.VITE_API_BASE_URL || '/api',
+  baseURL: "/api",
   timeout: 15000,
-  headers: {
-    'Content-Type': 'application/json'
-  }
-})
+  headers: { "Content-Type": "application/json" },
+});
 
+// 请求拦截：自动注入 token
+http.interceptors.request.use(
+  (config) => {
+    const token = localStorage.getItem(TOKEN_KEY);
+    if (token) {
+      config.headers.Authorization = "Bearer " + token;
+    }
+    return config;
+  },
+  (error) => Promise.reject(error),
+);
+
+// 响应拦截：解包 data + 统一错误处理
 http.interceptors.response.use(
-  (response: AxiosResponse) => response,
-  (error: AxiosError<ApiEnvelope<unknown>>) => {
-    const backendMessage = error.response?.data?.message
-    const message = backendMessage || error.message || '网络请求失败，请稍后重试'
-    return Promise.reject(new Error(message))
-  }
-)
+  (response) => response.data,
+  (error) => {
+    const status: number | undefined = error && error.response ? error.response.status : undefined;
+    const body = error && error.response ? error.response.data : undefined;
+    const message: string =
+      (body && (body.message || body.error)) ||
+      (error && error.message) ||
+      "网络请求失败，请稍后重试";
 
-function unwrap<T>(payload: unknown): T {
-  if (payload && typeof payload === 'object' && 'data' in (payload as Record<string, unknown>)) {
-    const envelope = payload as ApiEnvelope<T>
-    const code = envelope.code
-    if (code !== undefined && code !== 0 && code !== 200) {
-      throw new Error(envelope.message || '请求失败')
+    // 未登录或 token 失效：清理并跳转登录页（携带回跳地址）
+    if (status === 401 && window.location.pathname !== "/login") {
+      localStorage.removeItem(TOKEN_KEY);
+      const redirect = encodeURIComponent(
+        window.location.pathname + window.location.search,
+      );
+      window.location.href = "/login?redirect=" + redirect;
     }
-    return (envelope.data as T) as T
-  }
-  return payload as T
-}
 
-async function request<T>(config: AxiosRequestConfig): Promise<T> {
-  const response = await http.request<unknown>(config)
-  return unwrap<T>(response.data)
-}
+    return Promise.reject(new Error(message));
+  },
+);
 
-function buildQuery(params: Record<string, unknown> = {}): Record<string, string> {
-  const query: Record<string, string> = {}
+/** 剔除空值参数，避免把 undefined / 空串拼进 query */
+function cleanParams(
+  params?: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  if (!params) return undefined;
+  const result: Record<string, unknown> = {};
   Object.keys(params).forEach((key) => {
-    const value = params[key]
-    if (value === undefined || value === null || value === '') {
-      return
-    }
-    query[key] = String(value)
-  })
-  return query
+    const value = params[key];
+    if (value === undefined || value === null || value === "") return;
+    result[key] = value;
+  });
+  return result;
 }
 
-function normalizePage<T>(raw: unknown, fallback: PostListQuery): PageResult<T> {
-  const page = Number(fallback.page ?? 1) || 1
-  const pageSize = Number(fallback.pageSize ?? 10) || 10
+/** 统一请求封装：返回值已是响应体，无需再取 .data */
+const request = {
+  get<T>(
+    url: string,
+    params?: Record<string, unknown>,
+    config?: AxiosRequestConfig,
+  ): Promise<T> {
+    return http.get(url, { params: cleanParams(params), ...config }) as unknown as Promise<T>;
+  },
+  post<T>(
+    url: string,
+    data?: unknown,
+    config?: AxiosRequestConfig,
+  ): Promise<T> {
+    return http.post(url, data, config) as unknown as Promise<T>;
+  },
+  put<T>(
+    url: string,
+    data?: unknown,
+    config?: AxiosRequestConfig,
+  ): Promise<T> {
+    return http.put(url, data, config) as unknown as Promise<T>;
+  },
+  patch<T>(
+    url: string,
+    data?: unknown,
+    config?: AxiosRequestConfig,
+  ): Promise<T> {
+    return http.patch(url, data, config) as unknown as Promise<T>;
+  },
+  delete<T>(url: string, config?: AxiosRequestConfig): Promise<T> {
+    return http.delete(url, config) as unknown as Promise<T>;
+  },
+};
 
-  if (Array.isArray(raw)) {
-    return { list: raw as T[], total: (raw as T[]).length, page, pageSize }
-  }
+/* ----------------------------- 文章接口 ----------------------------- */
 
-  if (raw && typeof raw === 'object') {
-    const obj = raw as Record<string, unknown>
-    const list = (obj.list ?? obj.items ?? obj.records ?? []) as T[]
-    const total = Number(obj.total ?? obj.count ?? list.length) || list.length
-    const respPage = Number(obj.page ?? obj.pageNum ?? page) || page
-    const respSize = Number(obj.pageSize ?? obj.page_size ?? pageSize) || pageSize
-    return { list, total, page: respPage, pageSize: respSize }
-  }
-
-  return { list: [], total: 0, page, pageSize }
+/** 文章列表（分页 / 关键字 / 标签 / 状态 / 排序） */
+export function fetchPostList(
+  query: PostListQuery = {},
+): Promise<PageResult<Post>> {
+  return request.get<PageResult<Post>>("/posts", query as Record<string, unknown>);
 }
 
-/** 分页查询文章列表 */
-export async function fetchPosts(query: PostListQuery = {}): Promise<PageResult<Post>> {
-  const data = await request<unknown>({
-    url: '/posts',
-    method: 'get',
-    params: buildQuery({
-      page: query.page ?? 1,
-      page_size: query.pageSize ?? 10,
-      keyword: query.keyword,
-      status: query.status,
-      tag: query.tag,
-      author: query.author,
-      sort_by: query.sortBy,
-      order: query.order
-    })
-  })
-  return normalizePage<Post>(data, query)
+/** 文章详情（含 Markdown 原文与标签） */
+export function fetchPostDetail(id: number): Promise<Post> {
+  return request.get<Post>("/posts/" + id);
 }
 
-/** 按 id 获取文章详情 */
-export async function fetchPostById(id: number | string): Promise<Post> {
-  return request<Post>({ url: `/posts/${id}`, method: 'get' })
-}
-
-/** 按 slug 获取文章详情 */
-export async function fetchPostBySlug(slug: string): Promise<Post> {
-  return request<Post>({ url: `/posts/slug/${encodeURIComponent(slug)}`, method: 'get' })
+/** 通过 slug 获取文章详情 */
+export function fetchPostBySlug(slug: string): Promise<Post> {
+  return request.get<Post>("/posts/slug/" + encodeURIComponent(slug));
 }
 
 /** 新建文章 */
-export async function createPost(payload: PostPayload): Promise<Post> {
-  return request<Post>({ url: '/posts', method: 'post', data: payload })
+export function createPost(payload: PostPayload): Promise<Post> {
+  return request.post<Post>("/posts", payload);
 }
 
-/** 更新文章 */
-export async function updatePost(id: number | string, payload: Partial<PostPayload>): Promise<Post> {
-  return request<Post>({ url: `/posts/${id}`, method: 'put', data: payload })
+/** 更新文章（局部字段） */
+export function updatePost(
+  id: number,
+  payload: Partial<PostPayload>,
+): Promise<Post> {
+  return request.put<Post>("/posts/" + id, payload);
 }
 
 /** 删除文章 */
-export async function deletePost(id: number | string): Promise<void> {
-  await request<unknown>({ url: `/posts/${id}`, method: 'delete' })
+export function deletePost(id: number): Promise<void> {
+  return request.delete<void>("/posts/" + id);
 }
 
-/** 修改文章状态（草稿 / 发布 / 归档） */
-export async function updatePostStatus(id: number | string, status: PostStatus): Promise<Post> {
-  return request<Post>({ url: `/posts/${id}/status`, method: 'patch', data: { status } })
+/** 修改发布状态（草稿 <-> 发布） */
+export function updatePostStatus(
+  id: number,
+  status: PostStatus,
+): Promise<Post> {
+  return request.patch<Post>("/posts/" + id + "/status", { status });
 }
 
-/** 发布文章 */
-export async function publishPost(id: number | string): Promise<Post> {
-  return updatePostStatus(id, 'published')
+/** 相关文章推荐 */
+export function fetchRelatedPosts(id: number, limit = 5): Promise<Post[]> {
+  return request.get<Post[]>("/posts/" + id + "/related", { limit });
 }
 
-/** 归档文章 */
-export async function archivePost(id: number | string): Promise<Post> {
-  return updatePostStatus(id, 'archived')
+/** 某个标签下的文章列表 */
+export function fetchPostsByTag(
+  tagId: number,
+  query: Omit<PostListQuery, "tagId"> = {},
+): Promise<PageResult<Post>> {
+  return request.get<PageResult<Post>>(
+    "/tags/" + tagId + "/posts",
+    query as Record<string, unknown>,
+  );
 }
 
-/** 点赞 */
-export async function likePost(id: number | string): Promise<Post> {
-  return request<Post>({ url: `/posts/${id}/like`, method: 'post' })
+/* ----------------------------- 评论接口 ----------------------------- */
+
+/** 获取某篇文章的评论（树形结构） */
+export function fetchComments(postId: number): Promise<Comment[]> {
+  return request.get<Comment[]>("/posts/" + postId + "/comments");
 }
 
-/** 浏览量 +1 */
-export async function increaseView(id: number | string): Promise<void> {
-  await request<unknown>({ url: `/posts/${id}/view`, method: 'post' })
+/** 发表评论（parentId 存在时为回复） */
+export function createComment(
+  postId: number,
+  payload: CommentPayload,
+): Promise<Comment> {
+  return request.post<Comment>("/posts/" + postId + "/comments", payload);
 }
 
-/** 关键字搜索 */
-export async function searchPosts(keyword: string, query: PostListQuery = {}): Promise<PageResult<Post>> {
-  return fetchPosts({ ...query, keyword })
+/** 删除评论 */
+export function deleteComment(commentId: number): Promise<void> {
+  return request.delete<void>("/comments/" + commentId);
 }
 
-/** 按标签筛选 */
-export async function fetchPostsByTag(tag: string, query: PostListQuery = {}): Promise<PageResult<Post>> {
-  return fetchPosts({ ...query, tag })
-}
+/* ----------------------------- 聚合导出 ----------------------------- */
 
-/** 最新文章 */
-export async function fetchRecentPosts(limit = 5): Promise<Post[]> {
-  const page = await fetchPosts({ page: 1, pageSize: limit, status: 'published', sortBy: 'published_at', order: 'desc' })
-  return page.list
-}
-
-export default {
-  fetchPosts,
-  fetchPostById,
+const postApi = {
+  fetchPostList,
+  fetchPostDetail,
   fetchPostBySlug,
   createPost,
   updatePost,
   deletePost,
   updatePostStatus,
-  publishPost,
-  archivePost,
-  likePost,
-  increaseView,
-  searchPosts,
+  fetchRelatedPosts,
   fetchPostsByTag,
-  fetchRecentPosts
-}
+  fetchComments,
+  createComment,
+  deleteComment,
+};
+
+export default postApi;

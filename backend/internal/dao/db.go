@@ -5,8 +5,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"strings"
-	"sync"
 	"time"
 
 	"gorm.io/driver/sqlite"
@@ -14,251 +12,232 @@ import (
 	gormlogger "gorm.io/gorm/logger"
 )
 
-const (
-	// defaultDBFileName 是未配置 DB_FILE 环境变量时使用的默认数据库文件路径。
-	defaultDBFileName = "data/blog.db"
-	// dbFileEnvKey 指定 SQLite 数据库文件位置的环境变量名。
-	dbFileEnvKey = "DB_FILE"
-	// debugEnvKey 打开后会把 GORM 日志级别提升到 Info。
-	debugEnvKey = "DEBUG"
-	// sqliteDriverName 是 GORM 使用的驱动名称。
-	sqliteDriverName = "sqlite"
+// DB 是全局 GORM 句柄，供 dao / service 层共享。
+var DB *gorm.DB
 
-	dataDirPerm  os.FileMode = 0o755
-	connMaxLife  time.Duration = time.Hour
-	busyTimeoutMs int = 5000
-)
+// ============================ 数据模型 ============================
 
-var (
-	dbOnce sync.Once
-	db     *gorm.DB
-	dbErr  error
-)
-
-// ---------------------------------------------------------------------------
-// 实体定义（dao 层统一维护表结构，其它 dao 文件直接复用这些类型）
-// ---------------------------------------------------------------------------
-
-// User 博客用户（作者 / 评论者）。
+// User 用户表：登录、鉴权、作者信息。
 type User struct {
 	ID        uint           `gorm:"primaryKey" json:"id"`
-	Username  string         `gorm:"size:64;uniqueIndex;not null" json:"username"`
-	Email     string         `gorm:"size:128;uniqueIndex" json:"email"`
-	Password  string         `gorm:"size:128;not null" json:"-"`
-	Nickname  string         `gorm:"size:64" json:"nickname"`
+	Username  string         `gorm:"uniqueIndex;size:50;not null" json:"username"`
+	Email     string         `gorm:"uniqueIndex;size:120;not null" json:"email"`
+	Password  string         `gorm:"size:255;not null" json:"-"`
+	Nickname  string         `gorm:"size:50" json:"nickname"`
 	Avatar    string         `gorm:"size:255" json:"avatar"`
-	Bio       string         `gorm:"type:text" json:"bio"`
-	Role      string         `gorm:"size:16;default:user;index" json:"role"`
+	Bio       string         `gorm:"size:255" json:"bio"`
+	Role      string         `gorm:"size:20;default:user;index" json:"role"`
 	CreatedAt time.Time      `json:"created_at"`
 	UpdatedAt time.Time      `json:"updated_at"`
 	DeletedAt gorm.DeletedAt `gorm:"index" json:"-"`
-
-	Articles []Article `gorm:"foreignKey:AuthorID" json:"articles,omitempty"`
 }
 
-// TableName 指定用户表名。
+// TableName 指定表名。
 func (User) TableName() string { return "users" }
 
-// Category 文章分类。
+// Category 分类表。
 type Category struct {
 	ID          uint           `gorm:"primaryKey" json:"id"`
-	Name        string         `gorm:"size:64;uniqueIndex;not null" json:"name"`
-	Slug        string         `gorm:"size:64;uniqueIndex;not null" json:"slug"`
+	Name        string         `gorm:"uniqueIndex;size:50;not null" json:"name"`
+	Slug        string         `gorm:"uniqueIndex;size:80;not null" json:"slug"`
 	Description string         `gorm:"size:255" json:"description"`
-	SortOrder   int            `gorm:"default:0;index" json:"sort_order"`
+	Sort        int            `gorm:"default:0;index" json:"sort"`
 	CreatedAt   time.Time      `json:"created_at"`
 	UpdatedAt   time.Time      `json:"updated_at"`
 	DeletedAt   gorm.DeletedAt `gorm:"index" json:"-"`
-
-	Articles []Article `gorm:"foreignKey:CategoryID" json:"articles,omitempty"`
 }
 
-// TableName 指定分类表名。
+// TableName 指定表名。
 func (Category) TableName() string { return "categories" }
 
-// Tag 文章标签。
+// Tag 标签表。
 type Tag struct {
 	ID        uint           `gorm:"primaryKey" json:"id"`
-	Name      string         `gorm:"size:64;uniqueIndex;not null" json:"name"`
-	Slug      string         `gorm:"size:64;uniqueIndex;not null" json:"slug"`
+	Name      string         `gorm:"uniqueIndex;size:30;not null" json:"name"`
+	Slug      string         `gorm:"uniqueIndex;size:50;not null" json:"slug"`
+	Color     string         `gorm:"size:20;default:#409eff" json:"color"`
 	CreatedAt time.Time      `json:"created_at"`
 	UpdatedAt time.Time      `json:"updated_at"`
 	DeletedAt gorm.DeletedAt `gorm:"index" json:"-"`
-
-	Articles []Article `gorm:"many2many:article_tags" json:"articles,omitempty"`
 }
 
-// TableName 指定标签表名。
+// TableName 指定表名。
 func (Tag) TableName() string { return "tags" }
 
-// Article 博客文章（Markdown 正文 + 渲染后的 HTML）。
-type Article struct {
+// Post 文章表：保存 Markdown 原文与渲染后的 HTML。
+type Post struct {
 	ID           uint           `gorm:"primaryKey" json:"id"`
 	Title        string         `gorm:"size:200;not null;index" json:"title"`
-	Slug         string         `gorm:"size:200;uniqueIndex;not null" json:"slug"`
+	Slug         string         `gorm:"uniqueIndex;size:220" json:"slug"`
 	Summary      string         `gorm:"size:500" json:"summary"`
 	Content      string         `gorm:"type:text;not null" json:"content"`
 	HTMLContent  string         `gorm:"type:text" json:"html_content"`
-	CoverImage   string         `gorm:"size:255" json:"cover_image"`
-	AuthorID     uint           `gorm:"index;not null" json:"author_id"`
+	Cover        string         `gorm:"size:255" json:"cover"`
+	AuthorID     uint           `gorm:"index" json:"author_id"`
 	Author       User           `gorm:"foreignKey:AuthorID" json:"author,omitempty"`
 	CategoryID   *uint          `gorm:"index" json:"category_id"`
 	Category     *Category      `gorm:"foreignKey:CategoryID" json:"category,omitempty"`
-	Tags         []Tag          `gorm:"many2many:article_tags;constraint:OnUpdate:CASCADE,OnDelete:CASCADE" json:"tags,omitempty"`
-	Status       string         `gorm:"size:16;default:draft;index" json:"status"`
-	ViewCount    int64          `gorm:"default:0" json:"view_count"`
-	CommentCount int64          `gorm:"default:0" json:"comment_count"`
+	Tags         []Tag          `gorm:"many2many:post_tags;joinForeignKey:PostID;joinReferences:TagID" json:"tags,omitempty"`
+	Status       string         `gorm:"size:20;default:draft;index" json:"status"`
+	ViewCount    int            `gorm:"default:0" json:"view_count"`
+	CommentCount int            `gorm:"default:0" json:"comment_count"`
+	Top          bool           `gorm:"default:false;index" json:"top"`
 	PublishedAt  *time.Time     `json:"published_at"`
 	CreatedAt    time.Time      `json:"created_at"`
 	UpdatedAt    time.Time      `json:"updated_at"`
 	DeletedAt    gorm.DeletedAt `gorm:"index" json:"-"`
 }
 
-// TableName 指定文章表名。
-func (Article) TableName() string { return "articles" }
+// TableName 指定表名。
+func (Post) TableName() string { return "posts" }
 
-// ArticleTag 文章与标签的多对多关联表。
-type ArticleTag struct {
-	ArticleID uint      `gorm:"primaryKey" json:"article_id"`
-	TagID     uint      `gorm:"primaryKey" json:"tag_id"`
-	CreatedAt time.Time `json:"created_at"`
-
-	Article Article `gorm:"foreignKey:ArticleID" json:"-"`
-	Tag     Tag     `gorm:"foreignKey:TagID" json:"-"`
-}
-
-// TableName 指定关联表名。
-func (ArticleTag) TableName() string { return "article_tags" }
-
-// Comment 文章评论，支持通过 ParentID 实现楼中楼回复。
+// Comment 评论表，ParentID 支持一级回复。
 type Comment struct {
 	ID        uint           `gorm:"primaryKey" json:"id"`
-	ArticleID uint           `gorm:"index;not null" json:"article_id"`
-	Article   Article        `gorm:"foreignKey:ArticleID" json:"article,omitempty"`
-	UserID    uint           `gorm:"index;not null" json:"user_id"`
-	User      User           `gorm:"foreignKey:UserID" json:"user,omitempty"`
-	ParentID  *uint          `gorm:"index" json:"parent_id"`
+	PostID    uint           `gorm:"index;not null" json:"post_id"`
+	Post      Post           `gorm:"foreignKey:PostID" json:"post,omitempty"`
+	AuthorID  *uint          `gorm:"index" json:"author_id"`
+	Author    *User          `gorm:"foreignKey:AuthorID" json:"author,omitempty"`
+	Nickname  string         `gorm:"size:50" json:"nickname"`
+	Email     string         `gorm:"size:120" json:"email"`
 	Content   string         `gorm:"type:text;not null" json:"content"`
-	Status    string         `gorm:"size:16;default:visible;index" json:"status"`
+	ParentID  *uint          `gorm:"index" json:"parent_id"`
+	Replies   []Comment      `gorm:"foreignKey:ParentID" json:"replies,omitempty"`
 	CreatedAt time.Time      `json:"created_at"`
 	UpdatedAt time.Time      `json:"updated_at"`
 	DeletedAt gorm.DeletedAt `gorm:"index" json:"-"`
 }
 
-// TableName 指定评论表名。
+// TableName 指定表名。
 func (Comment) TableName() string { return "comments" }
 
-// allModels 返回需要自动迁移的全部模型，新增实体时在此登记。
-func allModels() []any {
-	return []any{
-		&User{},
-		&Category{},
-		&Tag{},
-		&Article{},
-		&ArticleTag{},
-		&Comment{},
-	}
-}
+// ============================ 初始化 ============================
 
-// ---------------------------------------------------------------------------
-// 数据库初始化
-// ---------------------------------------------------------------------------
-
-// InitDB 初始化数据库连接并执行自动迁移，重复调用只会初始化一次。
+// InitDB 初始化数据库连接、执行迁移，并返回全局句柄。
+// 可通过环境变量 DB_DSN 指定数据库文件路径，默认 data/blog.db。
 func InitDB() (*gorm.DB, error) {
-	dbOnce.Do(func() {
-		path := resolveDBPath()
-		db, dbErr = openDB(path)
-		if dbErr != nil {
-			log.Printf("[ai-blog-v2] init database failed: %v", dbErr)
-			return
-		}
-		log.Printf("[ai-blog-v2] database ready at %s", path)
-	})
-	return db, dbErr
-}
-
-// DB 返回全局 *gorm.DB 单例；初始化失败时直接终止进程，避免后续空指针。
-func DB() *gorm.DB {
-	conn, err := InitDB()
-	if err != nil {
-		log.Fatalf("[ai-blog-v2] database unavailable: %v", err)
+	dsn := os.Getenv("DB_DSN")
+	if dsn == "" {
+		dsn = "data/blog.db"
 	}
-	return conn
+
+	if dir := filepath.Dir(dsn); dir != "" && dir != "." && dir != "/" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, fmt.Errorf("dao: 创建数据目录失败: %w", err)
+		}
+	}
+
+	logLevel := gormlogger.Warn
+	if os.Getenv("APP_ENV") == "dev" || os.Getenv("APP_ENV") == "debug" {
+		logLevel = gormlogger.Info
+	}
+
+	db, err := gorm.Open(sqlite.Open(dsn+"?_foreign_keys=on&_busy_timeout=5000"), &gorm.Config{
+		Logger: gormlogger.Default.LogMode(logLevel),
+		NowFunc: func() time.Time {
+			return time.Now().Local()
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("dao: 连接数据库失败: %w", err)
+	}
+
+	sqlDB, err := db.DB()
+	if err != nil {
+		return nil, fmt.Errorf("dao: 获取底层连接失败: %w", err)
+	}
+	// SQLite 单写模型，限制连接数避免 database is locked
+	sqlDB.SetMaxOpenConns(1)
+	sqlDB.SetMaxIdleConns(1)
+	sqlDB.SetConnMaxLifetime(time.Hour)
+
+	if err := AutoMigrate(db); err != nil {
+		return nil, err
+	}
+
+	DB = db
+	log.Printf("dao: 数据库已就绪 (%s)", dsn)
+	return db, nil
 }
 
-// CloseDB 关闭底层连接池，供优雅退出时调用。
-func CloseDB() error {
+// AutoMigrate 执行表结构迁移。
+func AutoMigrate(db *gorm.DB) error {
 	if db == nil {
+		return fmt.Errorf("dao: 数据库未初始化")
+	}
+	if err := db.AutoMigrate(&User{}, &Category{}, &Tag{}, &Post{}, &Comment{}); err != nil {
+		return fmt.Errorf("dao: 自动迁移失败: %w", err)
+	}
+	return nil
+}
+
+// GetDB 返回全局句柄，未初始化时直接 panic，避免空指针扩散。
+func GetDB() *gorm.DB {
+	if DB == nil {
+		panic("dao: DB 未初始化，请先调用 dao.InitDB()")
+	}
+	return DB
+}
+
+// Tx 在同一个事务中执行 fn，fn 返回 error 时自动回滚。
+func Tx(fn func(tx *gorm.DB) error) error {
+	return GetDB().Transaction(fn)
+}
+
+// CloseDB 关闭底层连接池，进程退出前调用。
+func CloseDB() error {
+	if DB == nil {
 		return nil
 	}
-	sqlDB, err := db.DB()
+	sqlDB, err := DB.DB()
 	if err != nil {
 		return err
 	}
 	return sqlDB.Close()
 }
 
-// resolveDBPath 读取 DB_FILE 环境变量并转换为绝对路径。
-func resolveDBPath() string {
-	p := strings.TrimSpace(os.Getenv(dbFileEnvKey))
-	if p == "" {
-		p = defaultDBFileName
+// SeedDefaultAdmin 确保存在一个管理员账号。
+// hashedPassword 必须由 service 层完成哈希（如 bcrypt）后传入，dao 层不做密码策略。
+func SeedDefaultAdmin(username, hashedPassword string) error {
+	var count int64
+	if err := GetDB().Model(&User{}).Where("role = ?", "admin").Count(&count).Error; err != nil {
+		return fmt.Errorf("dao: 检查管理员失败: %w", err)
 	}
-	if abs, err := filepath.Abs(p); err == nil {
-		return abs
+	if count > 0 {
+		return nil
 	}
-	return p
+	admin := User{
+		Username: username,
+		Email:    username + "@localhost",
+		Password: hashedPassword,
+		Nickname: "管理员",
+		Role:     "admin",
+	}
+	if err := GetDB().Create(&admin).Error; err != nil {
+		return fmt.Errorf("dao: 创建管理员失败: %w", err)
+	}
+	log.Printf("dao: 已初始化默认管理员账号 %s", username)
+	return nil
 }
 
-// openDB 打开 SQLite 连接、配置连接池并执行迁移。
-func openDB(path string) (*gorm.DB, error) {
-	if dir := filepath.Dir(path); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, dataDirPerm); err != nil {
-			return nil, fmt.Errorf("create data dir %s: %w", dir, err)
+// SeedDefaultCategories 初始化默认分类（不存在时创建）。
+func SeedDefaultCategories() error {
+	defaults := []Category{
+		{Name: "技术", Slug: "tech", Description: "技术类文章", Sort: 1},
+		{Name: "生活", Slug: "life", Description: "生活随笔", Sort: 2},
+	}
+	db := GetDB()
+	for _, c := range defaults {
+		var count int64
+		if err := db.Model(&Category{}).Where("slug = ?", c.Slug).Count(&count).Error; err != nil {
+			return err
+		}
+		if count > 0 {
+			continue
+		}
+		if err := db.Create(&c).Error; err != nil {
+			return fmt.Errorf("dao: 创建默认分类 %s 失败: %w", c.Slug, err)
 		}
 	}
-
-	dsn := fmt.Sprintf("%s?_foreign_keys=on&_busy_timeout=%d&_journal_mode=WAL&_txlock=immediate",
-		path, busyTimeoutMs)
-
-	gormCfg := &gorm.Config{
-		Logger:                                gormlogger.Default.LogMode(currentLogLevel()),
-		NowFunc:                               func() time.Time { return time.Now().Local() },
-		DisableForeignKeyConstraintWhenMigrating: false,
-		TranslateError:                        true,
-	}
-
-	conn, err := gorm.Open(sqlite.Open(dsn), gormCfg)
-	if err != nil {
-		return nil, fmt.Errorf("open sqlite (%s): %w", sqliteDriverName, err)
-	}
-
-	sqlDB, err := conn.DB()
-	if err != nil {
-		return nil, fmt.Errorf("get underlying sql.DB: %w", err)
-	}
-	// SQLite 单文件写入，限制并发连接避免 database is locked。
-	sqlDB.SetMaxOpenConns(1)
-	sqlDB.SetMaxIdleConns(1)
-	sqlDB.SetConnMaxLifetime(connMaxLife)
-
-	if err := conn.AutoMigrate(allModels()...); err != nil {
-		return nil, fmt.Errorf("auto migrate: %w", err)
-	}
-
-	return conn, nil
-}
-
-// currentLogLevel 根据 DEBUG 环境变量决定 GORM 日志级别。
-func currentLogLevel() gormlogger.LogLevel {
-	if strings.EqualFold(strings.TrimSpace(os.Getenv(debugEnvKey)), "true") {
-		return gormlogger.Info
-	}
-	return gormlogger.Warn
-}
-
-// WithTransaction 在一个事务中执行 fn，出错自动回滚。
-func WithTransaction(fn func(tx *gorm.DB) error) error {
-	return DB().Transaction(fn)
+	return nil
 }

@@ -1,228 +1,198 @@
 /**
- * 文章（Post）相关类型定义
- * 字段命名与后端 backend/internal/handler、backend/internal/service 返回的 JSON 保持一致
- * 时间字段统一使用后端返回的 RFC3339 字符串
+ * ai-blog-v2 前端类型定义：文章 / 标签 / 评论
+ *
+ * 约定：
+ * 1. 所有时间字段统一使用后端返回的 ISO8601 字符串（如 "2026-12-05T22:16:58+08:00"）。
+ * 2. 所有接口返回统一走 ApiResponse<T> 包装。
+ * 3. 列表接口统一走 PageResult<T> 包装。
  */
 
-/** 文章发布状态：草稿 / 已发布 / 已归档 */
-export type PostStatus = 'draft' | 'published' | 'archived'
-
-/** 文章列表排序字段 */
-export type PostSortField =
-  | 'created_at'
-  | 'updated_at'
-  | 'published_at'
-  | 'view_count'
-  | 'like_count'
-  | 'comment_count'
-
-/** 排序方向 */
-export type SortOrder = 'asc' | 'desc'
-
-/** 标签 */
-export interface Tag {
-  id: number
-  name: string
-  slug: string
-  color?: string
-  postCount?: number
-  createdAt?: string
-  updatedAt?: string
-}
-
-/** 分类 */
-export interface Category {
-  id: number
-  name: string
-  slug: string
-  description?: string
-  postCount?: number
-  createdAt?: string
-  updatedAt?: string
-}
-
-/** 文章详情：包含 Markdown 原文与渲染后的 HTML */
-export interface Post {
-  id: number
-  title: string
-  slug: string
-  summary: string
-  /** Markdown 原文 */
-  content: string
-  /** 后端渲染好的 HTML，前端可直接 v-html */
-  contentHtml: string
-  /** 封面图地址，可能为空字符串 */
-  cover: string
-  authorId: number
-  authorName: string
-  authorAvatar?: string
-  categoryId: number
-  categoryName?: string
-  tags: Tag[]
-  status: PostStatus
-  /** 是否置顶 */
-  isTop: boolean
-  /** 是否允许评论 */
-  allowComment: boolean
-  viewCount: number
-  likeCount: number
-  commentCount: number
-  /** 正文字数 */
-  wordCount: number
-  /** 预计阅读时长（分钟） */
-  readingMinutes: number
-  /** 发布时间，未发布为 null */
-  publishedAt: string | null
-  createdAt: string
-  updatedAt: string
-}
-
-/** 列表项：不含 Markdown 正文，减少传输体积 */
-export type PostListItem = Omit<Post, 'content' | 'contentHtml'>
-
-/** 创建文章入参 */
-export interface PostCreateInput {
-  title: string
-  /** 不传时由后端根据标题生成 */
-  slug?: string
-  summary?: string
-  /** Markdown 原文 */
-  content: string
-  cover?: string
-  categoryId?: number
-  /** 标签名，不存在的标签由后端自动创建 */
-  tagNames?: string[]
-  status?: PostStatus
-  isTop?: boolean
-  allowComment?: boolean
-  publishedAt?: string | null
-}
-
-/** 更新文章入参：id 必填，其余字段按需局部更新 */
-export type PostUpdateInput = Partial<PostCreateInput> & { id: number }
-
-/** 文章列表查询条件 */
-export interface PostQuery {
-  page: number
-  pageSize: number
-  /** 标题 / 摘要 / 正文 模糊搜索 */
-  keyword?: string
-  status?: PostStatus | ''
-  categoryId?: number
-  tagId?: number
-  authorId?: number
-  sortField?: PostSortField
-  sortOrder?: SortOrder
-  /** 发布时间范围，格式 YYYY-MM-DD */
-  startDate?: string
-  endDate?: string
-}
-
-/** 通用分页结构 */
-export interface PageResult<T> {
-  list: T[]
-  total: number
-  page: number
-  pageSize: number
-  totalPages: number
-}
-
-/** 文章列表返回结构 */
-export type PostListResult = PageResult<PostListItem>
-
-/** 后端统一响应包装 */
+/** 通用 API 响应包装 */
 export interface ApiResponse<T> {
   code: number
   message: string
   data: T
 }
 
-/** 文章统计数据 */
-export interface PostStats {
-  totalPosts: number
-  publishedPosts: number
-  draftPosts: number
-  totalViews: number
-  totalLikes: number
-  totalComments: number
-  totalWords: number
+/** 通用分页结果 */
+export interface PageResult<T> {
+  list: T[]
+  total: number
+  page: number
+  pageSize: number
 }
 
-/** 编辑器表单状态 */
-export interface PostEditorState {
-  /** null 表示新建 */
-  id: number | null
-  title: string
-  slug: string
-  summary: string
+/** 用户简要信息（文章作者、评论作者共用） */
+export interface UserBrief {
+  id: number
+  username: string
+  nickname?: string
+  avatar?: string
+}
+
+/** 标签 */
+export interface Tag {
+  id: number
+  name: string
+  slug?: string
+  color?: string
+  description?: string
+  postCount?: number
+  createdAt?: string
+}
+
+/** 评论（支持一级嵌套回复） */
+export interface Comment {
+  id: number
+  postId: number
+  parentId?: number | null
+  authorId?: number | null
+  authorName: string
+  authorAvatar?: string
   content: string
-  cover: string
-  categoryId: number | null
-  tagNames: string[]
+  createdAt: string
+  children?: Comment[]
+}
+
+/** 文章状态：草稿 / 已发布 / 已归档 */
+export type PostStatus = 'draft' | 'published' | 'archived'
+
+/** 文章排序方式 */
+export type PostSort = 'latest' | 'hot' | 'views'
+
+/** 文章列表项（不含正文，字段精简） */
+export interface PostSummary {
+  id: number
+  title: string
+  summary: string
+  cover?: string
   status: PostStatus
-  isTop: boolean
-  allowComment: boolean
+  viewCount: number
+  commentCount: number
+  likeCount?: number
+  wordCount?: number
+  tags?: Tag[]
+  author?: UserBrief
+  createdAt: string
+  updatedAt?: string
+  publishedAt?: string
 }
 
-/** 新建文章时的空表单 */
-export const EMPTY_POST_EDITOR: PostEditorState = {
-  id: null,
-  title: '',
-  slug: '',
-  summary: '',
-  content: '',
-  cover: '',
-  categoryId: null,
-  tagNames: [],
-  status: 'draft',
-  isTop: false,
-  allowComment: true
+/** 文章正文目录树节点 */
+export interface TocItem {
+  id: string
+  title: string
+  level: number
+  children: TocItem[]
 }
 
-/** 状态展示文案映射 */
-export const POST_STATUS_LABEL: Record<PostStatus, string> = {
+/** 文章详情（含 Markdown 正文与渲染后的 HTML） */
+export interface PostDetail extends PostSummary {
+  content: string
+  contentHtml?: string
+  toc?: TocItem[]
+  readingMinutes?: number
+}
+
+/** 新建文章入参 */
+export interface PostCreatePayload {
+  title: string
+  content: string
+  summary?: string
+  cover?: string
+  status?: PostStatus
+  tagIds?: number[]
+  tags?: string[]
+  publishedAt?: string
+}
+
+/** 更新文章入参 */
+export type PostUpdatePayload = Partial<PostCreatePayload> & {
+  id: number
+}
+
+/** 文章列表查询参数 */
+export interface PostQuery {
+  page?: number
+  pageSize?: number
+  keyword?: string
+  tagId?: number
+  tagSlug?: string
+  status?: PostStatus
+  sort?: PostSort
+  authorId?: number
+}
+
+/** 评论列表查询参数 */
+export interface CommentQuery {
+  postId: number
+  page?: number
+  pageSize?: number
+}
+
+/** 发表评论入参 */
+export interface CommentCreatePayload {
+  postId: number
+  content: string
+  parentId?: number | null
+  nickname?: string
+  email?: string
+}
+
+/** 标签查询参数 */
+export interface TagQuery {
+  keyword?: string
+  limit?: number
+}
+
+/** 标签树节点（含子标签） */
+export interface TagTreeNode extends Tag {
+  children?: TagTreeNode[]
+}
+
+/** 文章列表分页结果 */
+export type PostListResult = PageResult<PostSummary>
+
+/** 评论分页结果 */
+export type CommentListResult = PageResult<Comment>
+
+/** 标签列表结果（后端可能返回数组或分页结构） */
+export type TagListResult = Tag[] | PageResult<Tag>
+
+/** 文章状态展示文案映射 */
+export const POST_STATUS_TEXT: Record<PostStatus, string> = {
   draft: '草稿',
   published: '已发布',
-  archived: '已归档'
+  archived: '已归档',
 }
 
-/** 状态对应的 Element Plus / 自定义标签类型 */
-export const POST_STATUS_TAG_TYPE: Record<PostStatus, 'info' | 'success' | 'warning'> = {
-  draft: 'info',
-  published: 'success',
-  archived: 'warning'
+/** 文章排序展示文案映射 */
+export const POST_SORT_TEXT: Record<PostSort, string> = {
+  latest: '最新发布',
+  hot: '最多评论',
+  views: '最多浏览',
 }
 
-/** 默认查询条件 */
-export const DEFAULT_POST_QUERY: PostQuery = {
-  page: 1,
-  pageSize: 10,
-  keyword: '',
-  status: '',
-  sortField: 'published_at',
-  sortOrder: 'desc'
-}
-
-/** 判断是否为已发布文章 */
-export function isPublished(post: Pick<Post, 'status'>): boolean {
-  return post.status === 'published'
-}
-
-/** 由文章详情构造编辑器表单状态 */
-export function toPostEditorState(post: Post): PostEditorState {
-  return {
-    id: post.id,
-    title: post.title,
-    slug: post.slug,
-    summary: post.summary,
-    content: post.content,
-    cover: post.cover,
-    categoryId: post.categoryId > 0 ? post.categoryId : null,
-    tagNames: (post.tags || []).map(function (tag) {
-      return tag.name
-    }),
-    status: post.status,
-    isTop: post.isTop,
-    allowComment: post.allowComment
+/** 类型守卫：判断是否为分页结构 */
+export function isPageResult<T>(value: unknown): value is PageResult<T> {
+  if (typeof value !== 'object' || value === null) {
+    return false
   }
+  const candidate = value as Record<string, unknown>
+  return Array.isArray(candidate.list) && typeof candidate.total === 'number'
+}
+
+/** 类型守卫：判断是否为文章详情 */
+export function isPostDetail(value: unknown): value is PostDetail {
+  if (typeof value !== 'object' || value === null) {
+    return false
+  }
+  return typeof (value as Record<string, unknown>).content === 'string'
+}
+
+export default {
+  POST_STATUS_TEXT,
+  POST_SORT_TEXT,
+  isPageResult,
+  isPostDetail,
 }
