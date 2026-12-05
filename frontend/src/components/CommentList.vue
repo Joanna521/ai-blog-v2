@@ -1,243 +1,210 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import axios from 'axios'
 
 interface CommentItem {
   id: number
-  article_id?: number
-  parent_id?: number
-  nickname: string
+  articleId?: number
+  authorId?: number
+  authorName: string
   content: string
-  created_at?: string
+  createdAt?: string
 }
 
-interface CommentForm {
-  nickname: string
-  content: string
+interface Props {
+  articleId: number | string
+  comments?: CommentItem[]
+  canDelete?: boolean
+  autoLoad?: boolean
+  maxContentLength?: number
 }
 
-const props = withDefaults(
-  defineProps<{
-    articleId?: number
-    comments?: CommentItem[]
-    pageSize?: number
-    isReadonly?: boolean
-  }>(),
-  {
-    articleId: 0,
-    comments: () => [],
-    pageSize: 50,
-    isReadonly: false
-  }
-)
+const props = withDefaults(defineProps<Props>(), {
+  comments: () => [],
+  canDelete: true,
+  autoLoad: true,
+  maxContentLength: 500
+})
 
 const emit = defineEmits<{
-  (e: 'loaded', payload: CommentItem[]): void
-  (e: 'created', payload: CommentItem): void
-  (e: 'removed', payload: CommentItem): void
+  (e: 'loaded', list: CommentItem[]): void
+  (e: 'submitted', item: CommentItem): void
+  (e: 'deleted', id: number): void
+  (e: 'error', err: unknown): void
 }>()
 
 const list = ref<CommentItem[]>([])
 const loading = ref(false)
 const submitting = ref(false)
 const errorMsg = ref('')
-const replyTarget = ref<CommentItem | null>(null)
-const form = reactive<CommentForm>({
-  nickname: '',
-  content: ''
-})
+const draft = ref('')
+const sortByNewest = ref(true)
 
-const http = axios.create({
-  baseURL: '/api',
-  timeout: 10000
-})
+function authHeaders(): Record<string, string> {
+  const token = localStorage.getItem('token') || localStorage.getItem('auth_token') || ''
+  return token ? { Authorization: 'Bearer ' + token } : {}
+}
 
-http.interceptors.request.use(function (config) {
-  const token = typeof window !== 'undefined' ? window.localStorage.getItem('token') : ''
-  if (token) {
-    config.headers.Authorization = 'Bearer ' + token
-  }
-  return config
-})
+function toTimestamp(value?: string): number {
+  if (!value) return 0
+  const t = new Date(value).getTime()
+  return Number.isNaN(t) ? 0 : t
+}
 
-function normalize(raw: any): CommentItem {
-  const item = raw || {}
+function normalizeOne(raw: any): CommentItem | null {
+  if (!raw || typeof raw !== 'object') return null
+  const data = raw.data && typeof raw.data === 'object' && !Array.isArray(raw.data) ? raw.data : raw
+  if (typeof data.id === 'undefined' || data.id === null) return null
+  const authorName = data.author_name ?? data.authorName ?? data.author ?? data.nickname ?? ''
+  const articleId = data.article_id ?? data.articleId
+  const authorId = data.author_id ?? data.authorId ?? data.user_id ?? data.userId
   return {
-    id: Number(item.id || 0),
-    article_id: item.article_id === undefined ? props.articleId : Number(item.article_id),
-    parent_id: item.parent_id === undefined ? 0 : Number(item.parent_id),
-    nickname: String(item.nickname || item.author || '游客'),
-    content: String(item.content || item.body || ''),
-    created_at: String(item.created_at || item.create_time || '')
+    id: Number(data.id),
+    articleId: typeof articleId === 'undefined' || articleId === null ? undefined : Number(articleId),
+    authorId: typeof authorId === 'undefined' || authorId === null ? undefined : Number(authorId),
+    authorName: String(authorName || ''),
+    content: String(data.content ?? data.body ?? ''),
+    createdAt: data.created_at ?? data.createdAt ?? data.create_time ?? ''
   }
 }
 
-function pad(n: number): string {
-  return n < 10 ? '0' + n : String(n)
-}
-
-function formatTime(value?: string): string {
-  if (!value) return '刚刚'
-  const d = new Date(value)
-  if (isNaN(d.getTime())) return value
-  return (
-    d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes())
-  )
-}
-
-function avatarText(nickname: string): string {
-  const name = (nickname || '游客').trim()
-  return name.length > 0 ? name.charAt(0).toUpperCase() : '游'
-}
-
-const PALETTE = ['#5b8ff9', '#5ad8a6', '#f6bd16', '#e8684a', '#6dc8ec', '#9270ca', '#ff9845']
-
-function avatarColor(nickname: string): string {
-  const name = nickname || 'guest'
-  let hash = 0
-  for (let i = 0; i < name.length; i++) {
-    hash = (hash * 31 + name.charCodeAt(i)) % 997
+function normalizeList(payload: any): CommentItem[] {
+  let source: any = payload
+  if (source && typeof source === 'object' && !Array.isArray(source)) {
+    source = source.data ?? source.list ?? source.items ?? source.comments ?? source.records ?? []
   }
-  return PALETTE[hash % PALETTE.length]
+  if (!Array.isArray(source)) return []
+  return source.map(normalizeOne).filter((item: CommentItem | null): item is CommentItem => item !== null)
 }
 
-const sortedComments = computed(function (): CommentItem[] {
+const sortedList = computed<CommentItem[]>(() => {
   const arr = list.value.slice()
-  arr.sort(function (a, b) {
-    const ta = a.created_at ? new Date(a.created_at).getTime() : 0
-    const tb = b.created_at ? new Date(b.created_at).getTime() : 0
-    if (ta !== tb) return tb - ta
-    return b.id - a.id
+  arr.sort((a, b) => {
+    const ta = toTimestamp(a.createdAt)
+    const tb = toTimestamp(b.createdAt)
+    return sortByNewest.value ? tb - ta : ta - tb
   })
-  return arr.slice(0, props.pageSize)
+  return arr
 })
 
-const total = computed(function (): number {
-  return list.value.length
-})
+const total = computed(() => list.value.length)
+const remaining = computed(() => props.maxContentLength - draft.value.length)
+const canSubmit = computed(() => !submitting.value && draft.value.trim().length > 0)
 
-function useLocalComments() {
-  list.value = (props.comments || []).map(normalize)
-  emit('loaded', list.value)
-}
-
-async function loadComments() {
-  if (!props.articleId) {
-    useLocalComments()
+async function fetchComments() {
+  if (props.articleId === '' || props.articleId === null || typeof props.articleId === 'undefined') {
+    list.value = []
     return
   }
   loading.value = true
   errorMsg.value = ''
   try {
-    const res = await http.get('/articles/' + props.articleId + '/comments')
-    const data = res.data
-    const rows = Array.isArray(data) ? data : data && data.data ? data.data : []
-    list.value = rows.map(normalize)
+    const res = await axios.get('/api/articles/' + props.articleId + '/comments')
+    list.value = normalizeList(res.data)
     emit('loaded', list.value)
   } catch (err) {
-    useLocalComments()
-    errorMsg.value = '评论加载失败，请稍后重试'
+    list.value = []
+    errorMsg.value = '评论加载失败，请稍后重试。'
+    emit('error', err)
   } finally {
     loading.value = false
   }
 }
 
-function replyTo(item: CommentItem) {
-  replyTarget.value = item
-  if (!form.nickname && item.nickname) {
-    form.nickname = item.nickname
-  }
-}
-
-function cancelReply() {
-  replyTarget.value = null
-}
-
 async function submitComment() {
-  const content = form.content.trim()
+  const content = draft.value.trim()
   if (!content) {
-    errorMsg.value = '评论内容不能为空'
+    errorMsg.value = '评论内容不能为空。'
     return
   }
-  if (content.length > 1000) {
-    errorMsg.value = '评论内容不能超过 1000 字'
+  if (content.length > props.maxContentLength) {
+    errorMsg.value = '评论内容超出长度限制。'
     return
-  }
-  const nickname = form.nickname.trim() || '游客'
-  const payload: any = {
-    article_id: props.articleId,
-    nickname: nickname,
-    content: content
-  }
-  if (replyTarget.value) {
-    payload.parent_id = replyTarget.value.id
   }
   submitting.value = true
   errorMsg.value = ''
   try {
-    const res = await http.post('/articles/' + props.articleId + '/comments', payload)
-    const raw = res.data && res.data.data ? res.data.data : res.data
-    const created = normalize(raw && raw.id ? raw : payload)
-    if (!created.id) created.id = Date.now()
-    if (!created.created_at) created.created_at = new Date().toISOString()
-    list.value = [created].concat(list.value)
-    emit('created', created)
-    form.content = ''
-    replyTarget.value = null
+    const res = await axios.post(
+      '/api/articles/' + props.articleId + '/comments',
+      { article_id: Number(props.articleId), content: content },
+      { headers: authHeaders() }
+    )
+    const created = normalizeOne(res.data)
+    if (created) {
+      list.value = [created].concat(list.value)
+      draft.value = ''
+      emit('submitted', created)
+    } else {
+      await fetchComments()
+    }
   } catch (err) {
-    errorMsg.value = '评论发布失败，请检查网络或登录状态'
+    errorMsg.value = '评论发布失败，请登录后再试。'
+    emit('error', err)
   } finally {
     submitting.value = false
   }
 }
 
-async function removeComment(item: CommentItem) {
-  if (!window.confirm('确定要删除这条评论吗？')) {
-    return
-  }
+async function removeComment(id: number) {
+  if (!window.confirm('确定要删除这条评论吗？')) return
   try {
-    await http.delete('/comments/' + item.id)
-    list.value = list.value.filter(function (c) {
-      return c.id !== item.id
-    })
-    emit('removed', item)
-    if (replyTarget.value && replyTarget.value.id === item.id) {
-      replyTarget.value = null
-    }
+    await axios.delete('/api/comments/' + id, { headers: authHeaders() })
+    list.value = list.value.filter((item) => item.id !== id)
+    emit('deleted', id)
   } catch (err) {
-    errorMsg.value = '删除失败，你可能没有权限操作该评论'
+    errorMsg.value = '删除失败，你可能没有权限执行该操作。'
+    emit('error', err)
   }
 }
 
+function formatTime(value?: string): string {
+  const ts = toTimestamp(value)
+  if (!ts) return '刚刚'
+  const diff = Date.now() - ts
+  const minute = 60 * 1000
+  const hour = 60 * minute
+  const day = 24 * hour
+  if (diff < minute) return '刚刚'
+  if (diff < hour) return Math.floor(diff / minute) + ' 分钟前'
+  if (diff < day) return Math.floor(diff / hour) + ' 小时前'
+  if (diff < 30 * day) return Math.floor(diff / day) + ' 天前'
+  const d = new Date(ts)
+  const pad = (n: number) => (n < 10 ? '0' + n : String(n))
+  return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes())
+}
+
+function avatarText(name?: string): string {
+  const text = (name || '匿名').trim()
+  return text ? text.charAt(0).toUpperCase() : '匿'
+}
+
 watch(
-  function () {
-    return props.articleId
-  },
-  function () {
-    replyTarget.value = null
-    loadComments()
+  () => props.articleId,
+  () => {
+    draft.value = ''
+    fetchComments()
   }
 )
 
 watch(
-  function () {
-    return props.comments
-  },
-  function (val) {
-    if (!props.articleId && val) {
-      list.value = val.map(normalize)
+  () => props.comments,
+  (val) => {
+    if (val && val.length > 0) {
+      list.value = normalizeList(val)
     }
   },
-  { deep: true }
+  { immediate: true }
 )
 
-onMounted(function () {
-  loadComments()
+onMounted(() => {
+  if (props.autoLoad && list.value.length === 0) {
+    fetchComments()
+  }
 })
 
 defineExpose({
-  loadComments,
-  list
+  refresh: fetchComments,
+  comments: sortedList
 })
 </script>
 
@@ -248,85 +215,70 @@ defineExpose({
         评论
         <span class="comment-list__count">{{ total }}</span>
       </h3>
-      <button type="button" class="comment-list__refresh" :disabled="loading" @click="loadComments">
-        {{ loading ? '加载中…' : '刷新' }}
-      </button>
+      <label class="comment-list__sort">
+        <input v-model="sortByNewest" type="checkbox" />
+        <span>{{ sortByNewest ? '最新在前' : '最早在前' }}</span>
+      </label>
     </header>
 
     <p v-if="errorMsg" class="comment-list__error">{{ errorMsg }}</p>
 
-    <form v-if="!isReadonly" class="comment-form" @submit.prevent="submitComment">
-      <div v-if="replyTarget" class="comment-form__reply">
-        <span>回复 @{{ replyTarget.nickname }}</span>
-        <button type="button" class="comment-form__cancel" @click="cancelReply">取消</button>
-      </div>
-      <div class="comment-form__row">
-        <input
-          v-model.trim="form.nickname"
-          class="comment-form__input"
-          type="text"
-          maxlength="24"
-          placeholder="你的昵称（可留空）"
-        />
-      </div>
-      <textarea
-        v-model="form.content"
-        class="comment-form__textarea"
-        rows="4"
-        maxlength="1000"
-        placeholder="友善发言，理性讨论…"
-      ></textarea>
-      <div class="comment-form__footer">
-        <span class="comment-form__hint">{{ form.content.length }} / 1000</span>
-        <button type="submit" class="comment-form__submit" :disabled="submitting">
-          {{ submitting ? '发布中…' : '发表评论' }}
-        </button>
-      </div>
-    </form>
+    <div v-if="loading" class="comment-list__loading">评论加载中…</div>
 
-    <div v-if="loading" class="comment-list__empty">正在加载评论…</div>
-    <div v-else-if="sortedComments.length === 0" class="comment-list__empty">还没有评论，来抢沙发吧～</div>
-    <ul v-else class="comment-list__items">
-      <li v-for="item in sortedComments" :key="item.id" class="comment-item">
-        <span class="comment-item__avatar" :style="{ backgroundColor: avatarColor(item.nickname) }">
-          {{ avatarText(item.nickname) }}
-        </span>
+    <ul v-else-if="sortedList.length" class="comment-list__items">
+      <li v-for="item in sortedList" :key="item.id" class="comment-item">
+        <div class="comment-item__avatar">{{ avatarText(item.authorName) }}</div>
         <div class="comment-item__body">
           <div class="comment-item__meta">
-            <span class="comment-item__nick">{{ item.nickname }}</span>
-            <span class="comment-item__time">{{ formatTime(item.created_at) }}</span>
+            <span class="comment-item__author">{{ item.authorName || '匿名' }}</span>
+            <time class="comment-item__time">{{ formatTime(item.createdAt) }}</time>
           </div>
           <p class="comment-item__content">{{ item.content }}</p>
-          <div class="comment-item__actions">
-            <button v-if="!isReadonly" type="button" class="comment-item__action" @click="replyTo(item)">回复</button>
-            <button
-              v-if="!isReadonly"
-              type="button"
-              class="comment-item__action comment-item__action--danger"
-              @click="removeComment(item)"
-            >
-              删除
-            </button>
-          </div>
         </div>
+        <button
+          v-if="canDelete"
+          class="comment-item__delete"
+          type="button"
+          @click="removeComment(item.id)"
+        >
+          删除
+        </button>
       </li>
     </ul>
+
+    <p v-else class="comment-list__empty">还没有评论，来抢沙发吧～</p>
+
+    <form class="comment-editor" @submit.prevent="submitComment">
+      <textarea
+        v-model="draft"
+        :maxlength="maxContentLength"
+        rows="4"
+        placeholder="友善发言，理性评论…"
+      ></textarea>
+      <footer class="comment-editor__footer">
+        <span class="comment-editor__counter">{{ remaining }} / {{ maxContentLength }}</span>
+        <button type="submit" :disabled="!canSubmit">
+          {{ submitting ? '发布中…' : '发表评论' }}
+        </button>
+      </footer>
+    </form>
   </section>
 </template>
 
 <style scoped>
 .comment-list {
-  width: 100%;
-  margin-top: 24px;
-  color: #24292f;
+  margin-top: 32px;
+  padding-top: 20px;
+  border-top: 1px solid #e8e8ee;
+  font-size: 14px;
+  color: #303133;
 }
 
 .comment-list__header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding-bottom: 12px;
-  border-bottom: 1px solid #eaecef;
+  margin-bottom: 16px;
 }
 
 .comment-list__title {
@@ -336,168 +288,76 @@ defineExpose({
 }
 
 .comment-list__count {
+  display: inline-block;
   margin-left: 6px;
-  padding: 2px 8px;
-  font-size: 12px;
-  font-weight: 500;
-  color: #5b8ff9;
-  background: rgba(91, 143, 249, 0.12);
+  padding: 0 8px;
   border-radius: 10px;
+  background: #eef2ff;
+  color: #4f46e5;
+  font-size: 12px;
+  line-height: 20px;
+  vertical-align: middle;
 }
 
-.comment-list__refresh {
-  padding: 4px 12px;
-  font-size: 13px;
-  color: #57606a;
+.comment-list__sort {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: #6b7280;
   cursor: pointer;
-  background: #fff;
-  border: 1px solid #dcdfe6;
-  border-radius: 6px;
-  transition: all 0.2s;
-}
-
-.comment-list__refresh:hover:not(:disabled) {
-  color: #5b8ff9;
-  border-color: #5b8ff9;
-}
-
-.comment-list__refresh:disabled {
-  cursor: not-allowed;
-  opacity: 0.6;
+  user-select: none;
+  font-size: 13px;
 }
 
 .comment-list__error {
-  margin: 12px 0 0;
+  margin: 0 0 12px;
   padding: 8px 12px;
-  font-size: 13px;
-  color: #d03050;
-  background: rgba(208, 48, 80, 0.08);
+  border: 1px solid #fecaca;
   border-radius: 6px;
+  background: #fef2f2;
+  color: #dc2626;
 }
 
-.comment-form {
-  margin: 16px 0 24px;
-  padding: 16px;
-  background: #f8f9fb;
-  border: 1px solid #eaecef;
-  border-radius: 8px;
-}
-
-.comment-form__reply {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 10px;
-  font-size: 13px;
-  color: #5b8ff9;
-}
-
-.comment-form__cancel {
-  padding: 2px 8px;
-  font-size: 12px;
-  color: #57606a;
-  cursor: pointer;
-  background: transparent;
-  border: 1px solid #dcdfe6;
-  border-radius: 4px;
-}
-
-.comment-form__row {
-  margin-bottom: 10px;
-}
-
-.comment-form__input {
-  width: 220px;
-  max-width: 100%;
-  padding: 8px 12px;
-  font-size: 14px;
-  border: 1px solid #dcdfe6;
-  border-radius: 6px;
-  outline: none;
-  transition: border-color 0.2s;
-}
-
-.comment-form__input:focus,
-.comment-form__textarea:focus {
-  border-color: #5b8ff9;
-}
-
-.comment-form__textarea {
-  width: 100%;
-  padding: 10px 12px;
-  font-size: 14px;
-  line-height: 1.6;
-  resize: vertical;
-  border: 1px solid #dcdfe6;
-  border-radius: 6px;
-  outline: none;
-  box-sizing: border-box;
-  transition: border-color 0.2s;
-}
-
-.comment-form__footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-top: 10px;
-}
-
-.comment-form__hint {
-  font-size: 12px;
-  color: #8c93a0;
-}
-
-.comment-form__submit {
-  padding: 8px 20px;
-  font-size: 14px;
-  color: #fff;
-  cursor: pointer;
-  background: #5b8ff9;
-  border: none;
-  border-radius: 6px;
-  transition: background 0.2s;
-}
-
-.comment-form__submit:hover:not(:disabled) {
-  background: #4a7de8;
-}
-
-.comment-form__submit:disabled {
-  cursor: not-allowed;
-  opacity: 0.6;
-}
-
+.comment-list__loading,
 .comment-list__empty {
-  padding: 32px 0;
-  font-size: 14px;
-  color: #8c93a0;
+  padding: 24px 0;
   text-align: center;
+  color: #9ca3af;
 }
 
 .comment-list__items {
+  list-style: none;
   margin: 0;
   padding: 0;
-  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
 }
 
 .comment-item {
   display: flex;
   gap: 12px;
-  padding: 16px 0;
-  border-bottom: 1px dashed #eaecef;
+  padding: 12px;
+  border-radius: 8px;
+  background: #fafafa;
+  transition: background 0.2s ease;
+}
+
+.comment-item:hover {
+  background: #f3f4f8;
 }
 
 .comment-item__avatar {
   flex: 0 0 36px;
   width: 36px;
   height: 36px;
-  font-size: 14px;
-  font-weight: 600;
-  color: #fff;
-  line-height: 36px;
-  text-align: center;
   border-radius: 50%;
-  user-select: none;
+  background: #4f46e5;
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 600;
 }
 
 .comment-item__body {
@@ -508,55 +368,89 @@ defineExpose({
 .comment-item__meta {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+  margin-bottom: 4px;
 }
 
-.comment-item__nick {
-  font-size: 14px;
+.comment-item__author {
   font-weight: 600;
 }
 
 .comment-item__time {
+  color: #9ca3af;
   font-size: 12px;
-  color: #8c93a0;
 }
 
 .comment-item__content {
-  margin: 6px 0 0;
-  font-size: 14px;
+  margin: 0;
   line-height: 1.7;
-  color: #333;
   white-space: pre-wrap;
   word-break: break-word;
 }
 
-.comment-item__actions {
-  display: flex;
-  gap: 12px;
-  margin-top: 8px;
-}
-
-.comment-item__action {
-  padding: 0;
-  font-size: 12px;
-  color: #8c93a0;
-  cursor: pointer;
-  background: transparent;
+.comment-item__delete {
+  align-self: flex-start;
   border: none;
-  transition: color 0.2s;
+  background: transparent;
+  color: #9ca3af;
+  font-size: 12px;
+  cursor: pointer;
 }
 
-.comment-item__action:hover {
-  color: #5b8ff9;
+.comment-item__delete:hover {
+  color: #dc2626;
 }
 
-.comment-item__action--danger:hover {
-  color: #d03050;
+.comment-editor {
+  margin-top: 20px;
 }
 
-@media (max-width: 640px) {
-  .comment-form__input {
-    width: 100%;
-  }
+.comment-editor textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 10px 12px;
+  border: 1px solid #dcdfe6;
+  border-radius: 8px;
+  font-family: inherit;
+  font-size: 14px;
+  line-height: 1.6;
+  resize: vertical;
+  outline: none;
+}
+
+.comment-editor textarea:focus {
+  border-color: #4f46e5;
+  box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.12);
+}
+
+.comment-editor__footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 10px;
+}
+
+.comment-editor__counter {
+  color: #9ca3af;
+  font-size: 12px;
+}
+
+.comment-editor__footer button {
+  border: none;
+  border-radius: 6px;
+  padding: 8px 18px;
+  background: #4f46e5;
+  color: #fff;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.comment-editor__footer button:hover:enabled {
+  background: #4338ca;
+}
+
+.comment-editor__footer button:disabled {
+  background: #c7c9d6;
+  cursor: not-allowed;
 }
 </style>

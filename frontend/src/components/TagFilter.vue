@@ -1,273 +1,242 @@
-<script lang="ts">
-/**
- * TagFilter 组件对外暴露的标签数据结构。
- * 放在普通 <script> 块中，方便父组件通过 import type { TagItem } 复用。
- */
-export interface TagItem {
-  id?: number
+<script setup lang="ts">
+import { computed, onMounted, ref } from 'vue'
+import axios from 'axios'
+
+interface TagItem {
+  id: number
   name: string
-  slug?: string
   count?: number
 }
-</script>
 
-<script setup lang="ts">
-/**
- * TagFilter —— 博客标签筛选组件
- *
- * 用法示例：
- *   const tags = ref<TagItem[]>([])
- *   const active = ref<string | null>(null)
- *   <TagFilter :tags="tags" v-model="active" @change="reload" />
- *
- * 设计要点：
- * 1. 组件不发请求，标签数据由父组件传入，便于复用与单元测试；
- * 2. 通过 v-model 双向绑定当前选中标签，null / 空串表示「全部」；
- * 3. 纯 button 实现，支持键盘 Tab / Enter 操作，带 aria 属性。
- */
-import { computed } from 'vue'
-
-interface Props {
-  /** 标签列表，通常来自 GET /api/tags */
-  tags: TagItem[]
-  /** 当前选中的标签名，null 或空字符串表示「全部」 */
-  modelValue?: string | null
-  /** 是否显示「全部」选项 */
-  showAll?: boolean
-  /** 「全部」选项文案 */
-  allLabel?: string
-  /** 加载中状态，展示骨架占位 */
-  loading?: boolean
-  /** 尺寸 */
-  size?: 'small' | 'medium' | 'large'
-  /** 是否按文章数量倒序排列 */
-  sortDesc?: boolean
-}
-
-const props = withDefaults(defineProps<Props>(), {
-  modelValue: null,
-  showAll: true,
-  allLabel: '全部',
-  loading: false,
-  size: 'medium',
-  sortDesc: true
-})
+const props = withDefaults(
+  defineProps<{
+    tags?: TagItem[]
+    modelValue?: number | null
+    autoFetch?: boolean
+    apiUrl?: string
+    placeholder?: string
+    showAll?: boolean
+    allLabel?: string
+  }>(),
+  {
+    tags: () => [],
+    modelValue: null,
+    autoFetch: false,
+    apiUrl: '/api/tags',
+    placeholder: '暂无标签',
+    showAll: true,
+    allLabel: '全部'
+  }
+)
 
 const emit = defineEmits<{
-  (e: 'update:modelValue', value: string | null): void
-  (e: 'change', value: string | null): void
+  (e: 'update:modelValue', value: number | null): void
+  (e: 'change', value: number | null): void
 }>()
 
-/** 归一化后的当前选中标签，空串统一视为未选中 */
-const activeTag = computed<string | null>(() => {
-  const v = props.modelValue
-  return v && v.trim() !== '' ? v : null
+const remoteTags = ref<TagItem[]>([])
+const loading = ref(false)
+
+function normalize(raw: unknown): TagItem {
+  if (typeof raw === 'number' || typeof raw === 'string') {
+    const num = Number(raw)
+    return { id: Number.isNaN(num) ? 0 : num, name: String(raw) }
+  }
+
+  const item = (raw ?? {}) as Record<string, unknown>
+  const rawId = item.id ?? item.tagId ?? item.value ?? 0
+  const id = Number(rawId)
+  const safeId = Number.isNaN(id) ? 0 : id
+
+  const rawName = item.name ?? item.title ?? item.label ?? ''
+  const name = String(rawName).trim()
+
+  const rawCount = item.count ?? item.articleCount ?? item.postCount
+  let count: number | undefined
+  if (rawCount !== undefined && rawCount !== null) {
+    const parsed = Number(rawCount)
+    count = Number.isNaN(parsed) ? undefined : parsed
+  }
+
+  return { id: safeId, name: name || String(safeId), count }
+}
+
+const tagList = computed<TagItem[]>(() => {
+  const source: unknown[] =
+    props.tags && props.tags.length > 0 ? (props.tags as unknown[]) : remoteTags.value
+  return source
+    .map((item) => normalize(item))
+    .filter((item) => item.name !== '')
 })
 
-/** 排序后的标签列表（不修改父组件传入的数组） */
-const sortedTags = computed<TagItem[]>(() => {
-  const list = Array.isArray(props.tags) ? props.tags.slice() : []
-  if (!props.sortDesc) {
-    return list
-  }
-  return list.sort((a: TagItem, b: TagItem) => {
-    const ca = typeof a.count === 'number' ? a.count : 0
-    const cb = typeof b.count === 'number' ? b.count : 0
-    if (cb !== ca) {
-      return cb - ca
+const activeId = computed<number | null>(() => {
+  const value = props.modelValue
+  if (value === undefined || value === null) return null
+  const num = Number(value)
+  return Number.isNaN(num) ? null : num
+})
+
+function select(id: number | null) {
+  if (activeId.value === id) return
+  emit('update:modelValue', id)
+  emit('change', id)
+}
+
+async function fetchTags() {
+  loading.value = true
+  try {
+    const res = await axios.get(props.apiUrl)
+    const payload = res.data
+    let list: unknown[] = []
+    if (Array.isArray(payload)) {
+      list = payload
+    } else if (payload && Array.isArray(payload.data)) {
+      list = payload.data
+    } else if (payload && Array.isArray(payload.tags)) {
+      list = payload.tags
     }
-    return a.name.localeCompare(b.name)
-  })
-})
-
-/** 「全部」后面的汇总数量 */
-const allCount = computed<number | null>(() => {
-  if (!Array.isArray(props.tags) || props.tags.length === 0) {
-    return null
+    remoteTags.value = list.map((item) => normalize(item))
+  } catch (error) {
+    remoteTags.value = []
+  } finally {
+    loading.value = false
   }
-  let total = 0
-  for (const t of props.tags) {
-    total += typeof t.count === 'number' ? t.count : 0
-  }
-  return total
-})
-
-function tagKey(tag: TagItem, index: number): string {
-  return tag.slug || tag.name || 'tag-' + index
 }
 
-function select(value: string | null): void {
-  if (value === activeTag.value) {
-    return
+onMounted(() => {
+  if (props.autoFetch && props.tags.length === 0) {
+    fetchTags()
   }
-  emit('update:modelValue', value)
-  emit('change', value)
-}
+})
+
+defineExpose({ fetchTags })
 </script>
 
 <template>
-  <div class="tag-filter" :class="'tag-filter--' + size">
-    <span class="tag-filter__label">标签</span>
+  <div class="tag-filter">
+    <div class="tag-filter__header">
+      <span class="tag-filter__title">标签分类</span>
+      <span v-if="loading" class="tag-filter__loading">加载中…</span>
+    </div>
 
-    <div class="tag-filter__list" role="tablist" aria-label="按标签筛选文章">
-      <div v-if="loading" class="tag-filter__skeleton">
-        <span v-for="i in 5" :key="i" class="tag-filter__skeleton-item"></span>
-      </div>
+    <div v-if="tagList.length === 0" class="tag-filter__empty">
+      {{ placeholder }}
+    </div>
 
-      <template v-else>
-        <button
-          v-if="showAll"
-          type="button"
-          class="tag-filter__item"
-          :class="{ 'is-active': activeTag === null }"
-          role="tab"
-          :aria-selected="activeTag === null"
-          @click="select(null)"
-        >
-          <span class="tag-filter__name">{{ allLabel }}</span>
-          <span v-if="allCount !== null" class="tag-filter__count">{{ allCount }}</span>
-        </button>
+    <div v-else class="tag-filter__list">
+      <button
+        v-if="showAll"
+        type="button"
+        class="tag-chip"
+        :class="{ 'tag-chip--active': activeId === null }"
+        @click="select(null)"
+      >
+        <span class="tag-chip__name">{{ allLabel }}</span>
+      </button>
 
-        <button
-          v-for="(tag, index) in sortedTags"
-          :key="tagKey(tag, index)"
-          type="button"
-          class="tag-filter__item"
-          :class="{ 'is-active': activeTag === tag.name }"
-          role="tab"
-          :aria-selected="activeTag === tag.name"
-          @click="select(tag.name)"
-        >
-          <span class="tag-filter__name">{{ tag.name }}</span>
-          <span v-if="typeof tag.count === 'number'" class="tag-filter__count">{{ tag.count }}</span>
-        </button>
-
-        <p v-if="sortedTags.length === 0" class="tag-filter__empty">暂无标签</p>
-      </template>
+      <button
+        v-for="tag in tagList"
+        :key="tag.id"
+        type="button"
+        class="tag-chip"
+        :class="{ 'tag-chip--active': activeId === tag.id }"
+        @click="select(tag.id)"
+      >
+        <span class="tag-chip__name">{{ tag.name }}</span>
+        <span v-if="typeof tag.count === 'number'" class="tag-chip__count">{{ tag.count }}</span>
+      </button>
     </div>
   </div>
 </template>
 
 <style scoped>
 .tag-filter {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
-  padding: 12px 14px;
+  width: 100%;
+  padding: 14px 16px;
   background: #ffffff;
-  border: 1px solid #eceff3;
+  border: 1px solid #ebeef5;
   border-radius: 10px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
 }
 
-.tag-filter__label {
-  flex: none;
-  font-size: 13px;
+.tag-filter__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+.tag-filter__title {
+  font-size: 14px;
   font-weight: 600;
-  color: #8a94a6;
+  color: #303133;
   letter-spacing: 0.5px;
+}
+
+.tag-filter__loading {
+  font-size: 12px;
+  color: #909399;
+}
+
+.tag-filter__empty {
+  font-size: 13px;
+  color: #909399;
+  padding: 6px 0;
 }
 
 .tag-filter__list {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
   gap: 8px;
-  min-height: 28px;
 }
 
-.tag-filter__item {
+.tag-chip {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   padding: 5px 12px;
   font-size: 13px;
-  line-height: 1.4;
-  color: #4a5568;
-  background: #f4f6f9;
+  line-height: 18px;
+  color: #606266;
+  background: #f4f6f8;
   border: 1px solid transparent;
   border-radius: 999px;
   cursor: pointer;
-  transition: background-color 0.18s ease, color 0.18s ease, border-color 0.18s ease;
+  transition: all 0.2s ease;
+  outline: none;
 }
 
-.tag-filter__item:hover {
-  background: #e8eefc;
-  color: #2f6bff;
+.tag-chip:hover {
+  color: #409eff;
+  background: #ecf5ff;
 }
 
-.tag-filter__item:focus-visible {
-  outline: 2px solid #2f6bff;
-  outline-offset: 2px;
-}
-
-.tag-filter__item.is-active {
+.tag-chip--active {
   color: #ffffff;
-  background: #2f6bff;
-  border-color: #2f6bff;
+  background: #409eff;
+  border-color: #409eff;
 }
 
-.tag-filter__item.is-active .tag-filter__count {
+.tag-chip--active:hover {
   color: #ffffff;
-  background: rgba(255, 255, 255, 0.24);
+  background: #66b1ff;
 }
 
-.tag-filter__count {
+.tag-chip__name {
+  white-space: nowrap;
+}
+
+.tag-chip__count {
   min-width: 18px;
   padding: 0 5px;
   font-size: 11px;
   text-align: center;
-  color: #7a8699;
-  background: #e6eaf0;
+  color: inherit;
+  background: rgba(0, 0, 0, 0.08);
   border-radius: 999px;
 }
 
-.tag-filter__empty {
-  margin: 0;
-  font-size: 13px;
-  color: #a0a8b8;
-}
-
-.tag-filter__skeleton {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.tag-filter__skeleton-item {
-  display: block;
-  width: 68px;
-  height: 26px;
-  border-radius: 999px;
-  background: linear-gradient(90deg, #f0f2f5 25%, #e6e9ee 37%, #f0f2f5 63%);
-  background-size: 400% 100%;
-  animation: tag-filter-shimmer 1.4s ease infinite;
-}
-
-@keyframes tag-filter-shimmer {
-  0% {
-    background-position: 100% 50%;
-  }
-  100% {
-    background-position: 0 50%;
-  }
-}
-
-/* 尺寸变体 */
-.tag-filter--small .tag-filter__item {
-  padding: 3px 9px;
-  font-size: 12px;
-}
-
-.tag-filter--large .tag-filter__item {
-  padding: 7px 16px;
-  font-size: 14px;
-}
-
-@media (max-width: 600px) {
-  .tag-filter {
-    flex-direction: column;
-    align-items: flex-start;
-  }
+.tag-chip--active .tag-chip__count {
+  background: rgba(255, 255, 255, 0.25);
 }
 </style>

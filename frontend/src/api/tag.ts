@@ -1,212 +1,153 @@
-/**
- * 标签（Tag）相关接口封装
- *
- * 后端路由约定：
- *   GET    /api/tags                 标签列表（支持 keyword / page / page_size）
- *   GET    /api/tags/hot             热门标签（按文章数倒序）
- *   GET    /api/tags/article/:id     某篇文章关联的标签
- *   GET    /api/tags/:id             标签详情
- *   POST   /api/tags                 新建标签
- *   PUT    /api/tags/:id             更新标签
- *   DELETE /api/tags/:id             删除标签
- *
- * 统一约定：后端返回 { code, message, data } 信封结构时自动解包 data，
- * 直接返回裸数据时也原样透出。
- */
-import axios, { type AxiosInstance, type AxiosResponse, type AxiosRequestConfig } from 'axios'
+import request from '../utils/request'
 
-/** 标签实体 */
+/**
+ * 标签相关接口封装
+ * 对应后端路由：/api/tags、/api/tags/{id}、/api/tags/{id}/articles
+ * 依赖 frontend/src/utils/request.ts（axios 实例，baseURL = '/api'）
+ */
+
+/** 标签实体，与后端 model.Tag 对应 */
 export interface Tag {
   id: number
   name: string
   slug: string
   description?: string
-  color?: string
   article_count?: number
   created_at?: string
   updated_at?: string
 }
 
-/** 新建 / 更新标签的提交体 */
+/** 创建 / 更新标签的入参 */
 export interface TagPayload {
   name: string
   slug?: string
   description?: string
-  color?: string
 }
 
-/** 列表查询参数 */
-export interface TagQuery {
+/** 标签列表查询参数 */
+export interface TagListQuery {
   keyword?: string
   page?: number
   page_size?: number
 }
 
-/** 分页结果 */
-export interface TagPage {
-  list: Tag[]
+/** 分页返回结构 */
+export interface PageResult<T> {
+  list: T[]
   total: number
-  page: number
-  page_size: number
 }
 
-/** 后端统一响应信封 */
-interface ApiEnvelope<T> {
-  code?: number
-  message?: string
-  msg?: string
-  data?: T
-}
-
-const http: AxiosInstance = axios.create({
-  baseURL: '/api',
-  timeout: 15000,
-  headers: {
-    'Content-Type': 'application/json;charset=utf-8',
-  },
-})
-
-// ---- 请求拦截：自动携带登录态 ----
-http.interceptors.request.use(
-  (config) => {
-    const token = localStorage.getItem('token')
-    if (token) {
-      config.headers.Authorization = 'Bearer ' + token
-    }
-    return config
-  },
-  (error) => Promise.reject(error),
-)
-
-// ---- 响应拦截：解包信封 + 统一错误 ----
-http.interceptors.response.use(
-  (response: AxiosResponse) => {
-    const body = response.data
-    if (body && typeof body === 'object' && !Array.isArray(body) && 'code' in body) {
-      const env = body as ApiEnvelope<unknown>
-      if (env.code !== undefined && env.code !== 0) {
-        return Promise.reject(new Error(env.message || env.msg || '请求失败'))
-      }
-      return env.data
-    }
-    return body
-  },
-  (error) => {
-    const status: number | undefined = error?.response?.status
-    const serverMsg: string | undefined =
-      error?.response?.data?.message || error?.response?.data?.msg
-    if (status === 401) {
-      localStorage.removeItem('token')
-    }
-    const message = serverMsg || error?.message || '网络异常，请稍后重试'
-    return Promise.reject(new Error(message))
-  },
-)
-
-/** 泛型请求包装：屏蔽 axios 默认返回类型，直接拿到业务数据 */
-async function request<T>(config: AxiosRequestConfig): Promise<T> {
-  const res = await http.request<T>(config)
-  return res as unknown as T
-}
-
-/** 兜底把任意后端字段规整成 Tag，避免 undefined 导致页面渲染报错 */
-function normalizeTag(raw: unknown): Tag {
-  const item = (raw ?? {}) as Record<string, unknown>
-  return {
-    id: Number(item.id ?? 0),
-    name: String(item.name ?? ''),
-    slug: String(item.slug ?? item.name ?? ''),
-    description: item.description ? String(item.description) : undefined,
-    color: item.color ? String(item.color) : undefined,
-    article_count: Number(item.article_count ?? item.articleCount ?? 0),
-    created_at: item.created_at ? String(item.created_at) : undefined,
-    updated_at: item.updated_at ? String(item.updated_at) : undefined,
-  }
-}
-
-function normalizeTagList(raw: unknown): Tag[] {
-  if (Array.isArray(raw)) {
-    return raw.map(normalizeTag)
-  }
-  // 兼容后端返回 { list: [...] } 的情况
-  const obj = (raw ?? {}) as Record<string, unknown>
-  const list = obj.list ?? obj.items ?? obj.data
-  return Array.isArray(list) ? list.map(normalizeTag) : []
+/** 标签下的文章摘要（字段与 api/article.ts 中的 Article 保持一致） */
+export interface TagArticleBrief {
+  id: number
+  title: string
+  summary?: string
+  cover?: string
+  view_count?: number
+  created_at?: string
 }
 
 /**
- * 标签列表
- * 始终返回 Tag[]，分页信息可通过 fetchTagPage 获取
+ * 统一解包：兼容三种返回形态
+ * 1. axios 原始响应 { data: ... }
+ * 2. 后端包装 { code, message, data }
+ * 3. 拦截器已解包后的业务数据本身
  */
-export async function listTags(params?: TagQuery): Promise<Tag[]> {
-  const data = await request<unknown>({ url: '/tags', method: 'get', params })
-  return normalizeTagList(data)
+function unwrap<T>(payload: unknown): T {
+  if (!payload || typeof payload !== 'object') {
+    return payload as T
+  }
+  const obj = payload as Record<string, unknown>
+  if ('code' in obj) {
+    const code = Number(obj.code)
+    if (code !== 0 && code !== 200) {
+      const msg = typeof obj.message === 'string' && obj.message ? obj.message : '请求失败'
+      throw new Error(msg)
+    }
+    return obj.data as T
+  }
+  if ('data' in obj && !Array.isArray(obj.data)) {
+    return obj.data as T
+  }
+  return payload as T
 }
 
-/** 标签分页列表 */
-export async function fetchTagPage(params?: TagQuery): Promise<TagPage> {
-  const page = params?.page ?? 1
-  const pageSize = params?.page_size ?? 20
-  const data = await request<unknown>({ url: '/tags', method: 'get', params })
+/** 把后端可能返回的数组或分页对象统一成 PageResult */
+function toPageResult<T>(data: T[] | PageResult<T> | null | undefined): PageResult<T> {
+  if (!data) {
+    return { list: [], total: 0 }
+  }
   if (Array.isArray(data)) {
-    return { list: data.map(normalizeTag), total: data.length, page, page_size: pageSize }
+    return { list: data, total: data.length }
   }
-  const obj = (data ?? {}) as Record<string, unknown>
-  const rawList = obj.list ?? obj.items ?? obj.data
-  const list = Array.isArray(rawList) ? rawList.map(normalizeTag) : []
-  return {
-    list,
-    total: Number(obj.total ?? list.length),
-    page: Number(obj.page ?? page),
-    page_size: Number(obj.page_size ?? obj.pageSize ?? pageSize),
-  }
+  const list = Array.isArray(data.list) ? data.list : []
+  return { list, total: typeof data.total === 'number' ? data.total : list.length }
 }
 
-/** 热门标签（侧边栏 / 首页展示用） */
-export async function listHotTags(limit = 10): Promise<Tag[]> {
-  const data = await request<unknown>({ url: '/tags/hot', method: 'get', params: { limit } })
-  return normalizeTagList(data).slice(0, limit)
+/** GET /api/tags  获取标签列表（支持关键词与分页） */
+export async function fetchTags(query: TagListQuery = {}): Promise<PageResult<Tag>> {
+  const res = await request.get('/tags', { params: query })
+  return toPageResult<Tag>(unwrap<Tag[] | PageResult<Tag>>(res))
 }
 
-/** 某篇文章关联的标签（文章编辑页回填用） */
-export async function listTagsByArticle(articleId: number): Promise<Tag[]> {
-  const data = await request<unknown>({
-    url: '/tags/article/' + articleId,
-    method: 'get',
-  })
-  return normalizeTagList(data)
+/** GET /api/tags/{id}  获取单个标签详情 */
+export async function fetchTagById(id: number): Promise<Tag> {
+  const res = await request.get(`/tags/${id}`)
+  return unwrap<Tag>(res)
 }
 
-/** 标签详情 */
-export async function getTag(id: number): Promise<Tag> {
-  const data = await request<unknown>({ url: '/tags/' + id, method: 'get' })
-  return normalizeTag(data)
+/** GET /api/tags/slug/:slug  按 slug 获取标签（用于标签详情页） */
+export async function fetchTagBySlug(slug: string): Promise<Tag> {
+  const res = await request.get(`/tags/slug/${encodeURIComponent(slug)}`)
+  return unwrap<Tag>(res)
 }
 
-/** 新建标签 */
+/** GET /api/tags/{id}/articles  获取某个标签下的文章 */
+export async function fetchTagArticles(
+  id: number,
+  query: { page?: number; page_size?: number } = {},
+): Promise<PageResult<TagArticleBrief>> {
+  const res = await request.get(`/tags/${id}/articles`, { params: query })
+  return toPageResult<TagArticleBrief>(
+    unwrap<TagArticleBrief[] | PageResult<TagArticleBrief>>(res),
+  )
+}
+
+/** POST /api/tags  新建标签（需登录） */
 export async function createTag(payload: TagPayload): Promise<Tag> {
-  const data = await request<unknown>({ url: '/tags', method: 'post', data: payload })
-  return normalizeTag(data)
+  const res = await request.post('/tags', payload)
+  return unwrap<Tag>(res)
 }
 
-/** 更新标签 */
+/** PUT /api/tags/{id}  更新标签（需登录） */
 export async function updateTag(id: number, payload: TagPayload): Promise<Tag> {
-  const data = await request<unknown>({ url: '/tags/' + id, method: 'put', data: payload })
-  return normalizeTag(data)
+  const res = await request.put(`/tags/${id}`, payload)
+  return unwrap<Tag>(res)
 }
 
-/** 删除标签 */
+/** DELETE /api/tags/{id}  删除标签（需登录） */
 export async function deleteTag(id: number): Promise<void> {
-  await request<unknown>({ url: '/tags/' + id, method: 'delete' })
+  await request.delete(`/tags/${id}`)
+}
+
+/** 便捷方法：生成标签的 slug，前端新建表单可预填 */
+export function buildTagSlug(name: string): string {
+  return name
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '-')
+    .replace(/[^\w\u4e00-\u9fa5-]/g, '')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
 }
 
 export default {
-  listTags,
-  fetchTagPage,
-  listHotTags,
-  listTagsByArticle,
-  getTag,
+  fetchTags,
+  fetchTagById,
+  fetchTagBySlug,
+  fetchTagArticles,
   createTag,
   updateTag,
   deleteTag,
+  buildTagSlug,
 }
