@@ -1,19 +1,14 @@
-// Package dao 提供 ai-blog-v2 的数据访问层实现。
-//
-// 本文件实现文章(Post)相关的持久化操作，基于标准库 database/sql，
-// 不绑定具体驱动：驱动注册与连接初始化由 cmd/main.go 或独立的 db 包完成，
-// 之后通过 InitPostDAO(db) 注入本 DAO。
 package dao
 
 import (
-	"context"
-	"database/sql"
 	"errors"
 	"fmt"
-	"sort"
-	"strings"
-	"sync"
-	"time"
+	"regexp"
+	"strconv"
+	"strings"\n	"time"
+	"unicode"
+
+	"gorm.io/gorm"
 )
 
 // ---------------------------------------------------------------------------
@@ -21,909 +16,803 @@ import (
 // ---------------------------------------------------------------------------
 
 const (
-	// PostStatusDraft 草稿状态。
-	PostStatusDraft = "draft"
-	// PostStatusPublished 已发布状态。
+	// 分页默认值 / 上限
+	defaultPostPageSize = 10
+	maxPostPageSize     = 100
+	// slug 去重时最多尝试的后缀次数
+	slugSuffixLimit = 50
+	// slug 最大长度（列宽 220，留一点余量）
+	maxSlugLength = 200
+
+	// 文章状态
+	PostStatusDraft     = "draft"
 	PostStatusPublished = "published"
-	// PostStatusArchived 已归档状态。
-	PostStatusArchived = "archived"
 
-	// PostTable 文章表名。
-	PostTable = "posts"
-	// TagSeparator 标签在数据库中的分隔符（tags 字段以逗号分隔存储）。
-	TagSeparator = ","
-
-	// DefaultPageSize 默认分页大小。
-	DefaultPageSize = 10
-	// MaxPageSize 允许的最大分页大小。
-	MaxPageSize = 100
+	// 列表排序方式
+	PostSortLatest = "latest"
+	PostSortOldest = "oldest"
+	PostSortViews  = "views"
 )
 
-// postSelectColumns 统一的查询列顺序，必须与 scanPost 的扫描顺序保持一致。
-const postSelectColumns = "id, title, slug, summary, content, cover_image, tags, status, view_count, published_at, created_at, updated_at"
-
 // ---------------------------------------------------------------------------
-// 错误
+// 错误定义
 // ---------------------------------------------------------------------------
 
 var (
-	// ErrDAOUnavailable 表示 DAO 尚未注入数据库连接。
-	ErrDAOUnavailable = errors.New("dao: database is not initialized")
-	// ErrPostNotFound 表示目标文章不存在。
-	ErrPostNotFound = errors.New("dao: post not found")
-	// ErrPostSlugExists 表示 slug 唯一约束冲突。
-	ErrPostSlugExists = errors.New("dao: post slug already exists")
-	// ErrInvalidPostStatus 表示文章状态非法。
-	ErrInvalidPostStatus = errors.New("dao: invalid post status")
-	// ErrInvalidPostInput 表示文章入参校验失败。
-	ErrInvalidPostInput = errors.New("dao: invalid post input")
+	ErrDBNotInitialized   = errors.New("dao: database is not initialized")
+	ErrPostNotFound       = errors.New("dao: post not found")
+	ErrSlugExists         = errors.New("dao: slug already exists")
+	ErrInvalidPost        = errors.New("dao: invalid post")
+	ErrEmptyTitle         = errors.New("dao: post title is required")
+	ErrEmptyContent       = errors.New("dao: post content is required")
+	ErrEmptyTagName       = errors.New("dao: tag name is required")
+	ErrEmptyCommentBody   = errors.New("dao: comment content is required")
+	ErrCommentNotFound    = errors.New("dao: comment not found")
 )
 
 // ---------------------------------------------------------------------------
 // 模型
 // ---------------------------------------------------------------------------
 
-// Post 文章实体。Content 存放 Markdown 原文，Tags 在数据库中以逗号分隔字符串存储。
+// Post 文章
 type Post struct {
-	ID          int64      `json:"id"`
-	Title       string     `json:"title"`
-	Slug        string     `json:"slug"`
-	Summary     string     `json:"summary"`
-	Content     string     `json:"content"`
-	CoverImage  string     `json:"cover_image"`
-	Tags        []string   `json:"tags"`
-	Status      string     `json:"status"`
-	ViewCount   int64      `json:"view_count"`
-	PublishedAt *time.Time `json:"published_at"`
-	CreatedAt   time.Time  `json:"created_at"`
-	UpdatedAt   time.Time  `json:"updated_at"`
+	ID           uint           `gorm:"primaryKey" json:"id"`
+	Title        string         `gorm:"size:200;not null;index" json:"title"`
+	Slug         string         `gorm:"size:220;not null;uniqueIndex" json:"slug"`
+	Summary      string         `gorm:"size:500" json:"summary"`
+	Content      string         `gorm:"type:text;not null" json:"content"`
+	Cover        string         `gorm:"size:500" json:"cover"`
+	AuthorID     uint           `gorm:"index;not null;default:0" json:"authorId"`
+	Status       string         `gorm:"size:20;not null;default:draft;index" json:"status"`
+	ViewCount    int64          `gorm:"not null;default:0" json:"viewCount"`
+	CommentCount int64          `gorm:"not null;default:0" json:"commentCount"`
+	PublishedAt  *time.Time     `json:"publishedAt"`
+	CreatedAt    time.Time      `json:"createdAt"`
+	UpdatedAt    time.Time      `json:"updatedAt"`
+	DeletedAt    gorm.DeletedAt `gorm:"index" json:"-"`
+
+	Tags []Tag `gorm:"many2many:post_tags;joinForeignKey:PostID;joinReferences:TagID" json:"tags"`
 }
 
-// Validate 校验文章必填字段与状态合法性。
+// TableName 指定表名
+func (Post) TableName() string { return "posts" }
+
+// Validate 基础字段校验，同时规范化状态字段
 func (p *Post) Validate() error {
 	if p == nil {
-		return fmt.Errorf("%w: post is nil", ErrInvalidPostInput)
+		return ErrInvalidPost
 	}
 	if strings.TrimSpace(p.Title) == "" {
-		return fmt.Errorf("%w: title is required", ErrInvalidPostInput)
+		return ErrEmptyTitle
 	}
-	if strings.TrimSpace(p.Slug) == "" {
-		return fmt.Errorf("%w: slug is required", ErrInvalidPostInput)
+	if strings.TrimSpace(p.Content) == "" {
+		return ErrEmptyContent
 	}
-	if !IsValidPostStatus(p.Status) {
-		return fmt.Errorf("%w: %s", ErrInvalidPostStatus, p.Status)
+	if p.Status != PostStatusPublished {
+		p.Status = PostStatusDraft
 	}
 	return nil
 }
 
-// PostPatch 文章部分更新载荷，仅更新非 nil 字段。
-type PostPatch struct {
-	Title       *string
-	Slug        *string
-	Summary     *string
-	Content     *string
-	CoverImage  *string
-	Tags        *[]string
-	Status      *string
-	PublishedAt *time.Time
+// IsPublished 是否已发布
+func (p *Post) IsPublished() bool {
+	return p != nil && p.Status == PostStatusPublished
 }
 
-// IsEmpty 判断是否没有任何待更新字段。
-func (p PostPatch) IsEmpty() bool {
-	return p.Title == nil && p.Slug == nil && p.Summary == nil && p.Content == nil &&
-		p.CoverImage == nil && p.Tags == nil && p.Status == nil && p.PublishedAt == nil
+// Tag 标签
+type Tag struct {
+	ID        uint      `gorm:"primaryKey" json:"id"`
+	Name      string    `gorm:"size:50;not null;uniqueIndex" json:"name"`
+	Slug      string    `gorm:"size:60;not null;uniqueIndex" json:"slug"`
+	CreatedAt time.Time `json:"createdAt"`
+	UpdatedAt time.Time `json:"updatedAt"`
 }
 
-// PostQuery 文章列表查询条件。
+// TableName 指定表名
+func (Tag) TableName() string { return "tags" }
+
+// PostTag 文章与标签的关联表
+type PostTag struct {
+	PostID    uint      `gorm:"primaryKey;column:post_id" json:"postId"`
+	TagID     uint      `gorm:"primaryKey;column:tag_id" json:"tagId"`
+	CreatedAt time.Time `json:"createdAt"`
+}
+
+// TableName 指定表名
+func (PostTag) TableName() string { return "post_tags" }
+
+// Comment 文章评论
+type Comment struct {
+	ID        uint      `gorm:"primaryKey" json:"id"`
+	PostID    uint      `gorm:"index;not null" json:"postId"`
+	AuthorID  uint      `gorm:"index;default:0" json:"authorId"`
+	Nickname  string    `gorm:"size:50" json:"nickname"`
+	Email     string    `gorm:"size:120" json:"email"`
+	Content   string    `gorm:"type:text;not null" json:"content"`
+	ParentID  uint      `gorm:"index;default:0" json:"parentId"`
+	CreatedAt time.Time `json:"createdAt"`
+	UpdatedAt time.Time `json:"updatedAt"`
+}
+
+// TableName 指定表名
+func (Comment) TableName() string { return "comments" }
+
+// TagWithCount 标签及其关联文章数
+type TagWithCount struct {
+	ID        uint   `json:"id"`
+	Name      string `json:"name"`
+	Slug      string `json:"slug"`
+	PostCount int64  `json:"postCount"`
+}
+
+// PostQuery 文章列表查询条件
 type PostQuery struct {
-	Keyword  string // 模糊匹配 title / summary / content
-	Status   string // 精确匹配状态，空表示不限
-	Tag      string // 精确匹配单个标签
-	Page     int
-	PageSize int
-	OrderBy  string // created_at | updated_at | published_at | view_count | id
-	Desc     bool
-}
-
-// PostList 文章分页结果。
-type PostList struct {
-	Total    int64  `json:"total"`
 	Page     int    `json:"page"`
-	PageSize int    `json:"page_size"`
-	Items    []Post `json:"items"`
+	PageSize int    `json:"pageSize"`
+	Keyword  string `json:"keyword"`
+	Tag      string `json:"tag"`
+	Status   string `json:"status"`
+	AuthorID uint   `json:"authorId"`
+	Sort     string `json:"sort"`
 }
 
-// TagCount 标签聚合统计项。
-type TagCount struct {
-	Tag   string `json:"tag"`
-	Count int64  `json:"count"`
+// ---------------------------------------------------------------------------
+// DAO
+// ---------------------------------------------------------------------------
+
+// PostDAO 文章 / 标签 / 评论的数据访问对象
+type PostDAO struct {
+	db *gorm.DB
+}
+
+var (
+	postDB *gorm.DB
+	// DefaultPostDAO 进程内默认实例，由 InitPostDAO 注入句柄
+	DefaultPostDAO = &PostDAO{}
+)
+
+// InitPostDAO 注入 GORM 句柄，应用启动时调用一次即可
+func InitPostDAO(db *gorm.DB) {
+	postDB = db
+	DefaultPostDAO.db = db
+}
+
+// NewPostDAO 创建独立实例（便于单元测试注入内存库）
+func NewPostDAO(db *gorm.DB) *PostDAO {
+	return &PostDAO{db: db}
+}
+
+// Posts 返回默认 DAO 实例
+func Posts() *PostDAO { return DefaultPostDAO }
+
+// session 取当前可用的 GORM 句柄
+func (d *PostDAO) session() (*gorm.DB, error) {
+	if d != nil && d.db != nil {
+		return d.db, nil
+	}
+	if postDB != nil {
+		return postDB, nil
+	}
+	return nil, ErrDBNotInitialized
+}
+
+// AutoMigrate 迁移文章、标签、关联表与评论表
+func (d *PostDAO) AutoMigrate() error {
+	db, err := d.session()
+	if err != nil {
+		return err
+	}
+	return db.AutoMigrate(&Post{}, &Tag{}, &PostTag{}, &Comment{})
+}
+
+// ---------------------------------------------------------------------------
+// 文章 CRUD
+// ---------------------------------------------------------------------------
+
+// Create 新建文章，并在同一事务内绑定标签
+func (d *PostDAO) Create(post *Post) error {
+	if err := post.Validate(); err != nil {
+		return err
+	}
+	db, err := d.session()
+	if err != nil {
+		return err
+	}
+
+	now := time.Now()
+	post.Title = strings.TrimSpace(post.Title)
+	post.Slug = strings.TrimSpace(post.Slug)
+	if post.Slug == "" {
+		post.Slug = Slugify(post.Title)
+	}
+	slug, err := d.uniqueSlug(db, post.Slug, 0)
+	if err != nil {
+		return err
+	}
+	post.Slug = slug
+	if post.Status != PostStatusPublished {
+		post.Status = PostStatusDraft
+	}
+	if post.Status == PostStatusPublished && post.PublishedAt == nil {
+		post.PublishedAt = &now
+	}
+
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(post).Error; err != nil {
+			return err
+		}
+		if len(post.Tags) == 0 {
+			return nil
+		}
+		tags, err := d.resolveTags(tx, post.Tags)
+		if err != nil {
+			return err
+		}
+		return tx.Model(post).Association("Tags").Replace(tags)
+	})
+}
+
+// Update 更新文章（零值字段保持原值），post.Tags 为 nil 时不动标签
+func (d *PostDAO) Update(post *Post) error {
+	if post == nil || post.ID == 0 {
+		return ErrInvalidPost
+	}
+	db, err := d.session()
+	if err != nil {
+		return err
+	}
+
+	var existing Post
+	if err := db.First(&existing, post.ID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrPostNotFound
+		}
+		return err
+	}
+
+	title := existing.Title
+	if strings.TrimSpace(post.Title) != "" {
+		title = strings.TrimSpace(post.Title)
+	}
+	content := existing.Content
+	if strings.TrimSpace(post.Content) != "" {
+		content = strings.TrimSpace(post.Content)
+	}
+
+	base := existing.Slug
+	if trimmed := strings.TrimSpace(post.Slug); trimmed != "" && trimmed != existing.Slug {
+		base = trimmed
+	} else if title != existing.Title {
+		base = Slugify(title)
+	}
+	slug, err := d.uniqueSlug(db, base, existing.ID)
+	if err != nil {
+		return err
+	}
+
+	status := existing.Status
+	if post.Status == PostStatusDraft || post.Status == PostStatusPublished {
+		status = post.Status
+	}
+
+	publishedAt := existing.PublishedAt
+	if post.PublishedAt != nil {
+		publishedAt = post.PublishedAt
+	}
+	if status == PostStatusPublished && publishedAt == nil {
+		now := time.Now()
+		publishedAt = &now
+	}
+
+	summary := existing.Summary
+	if post.Summary != "" {
+		summary = post.Summary
+	}
+	cover := existing.Cover
+	if post.Cover != "" {
+		cover = post.Cover
+	}
+
+	updates := map[string]interface{}{
+		"title":        title,
+		"slug":         slug,
+		"summary":      summary,
+		"content":      content,
+		"cover":        cover,
+		"status":       status,
+		"published_at": publishedAt,
+		"updated_at":   time.Now(),
+	}
+
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&Post{}).Where("id = ?", existing.ID).Updates(updates).Error; err != nil {
+			return err
+		}
+		if post.Tags == nil {
+			return nil
+		}
+		if len(post.Tags) == 0 {
+			return tx.Model(&Post{}).Where("id = ?", existing.ID).Association("Tags").Clear()
+		}
+		tags, err := d.resolveTags(tx, post.Tags)
+		if err != nil {
+			return err
+		}
+		return tx.Model(&Post{}).Where("id = ?", existing.ID).Association("Tags").Replace(tags)
+	})
+}
+
+// Delete 删除文章（软删除），同时清理关联与评论
+func (d *PostDAO) Delete(id uint) error {
+	db, err := d.session()
+	if err != nil {
+		return err
+	}
+	return db.Transaction(func(tx *gorm.DB) error {
+		var post Post
+		if err := tx.First(&post, id).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrPostNotFound
+			}
+			return err
+		}
+		if err := tx.Exec("DELETE FROM post_tags WHERE post_id = ?", id).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("post_id = ?", id).Delete(&Comment{}).Error; err != nil {
+			return err
+		}
+		return tx.Delete(&Post{}, id).Error
+	})
+}
+
+// GetByID 按主键查询（预加载标签）
+func (d *PostDAO) GetByID(id uint) (*Post, error) {
+	db, err := d.session()
+	if err != nil {
+		return nil, err
+	}
+	var post Post
+	if err := db.Preload("Tags").First(&post, id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrPostNotFound
+		}
+		return nil, err
+	}
+	return &post, nil
+}
+
+// GetBySlug 按 slug 查询（预加载标签）
+func (d *PostDAO) GetBySlug(slug string) (*Post, error) {
+	db, err := d.session()
+	if err != nil {
+		return nil, err
+	}
+	var post Post
+	if err := db.Preload("Tags").Where("slug = ?", strings.TrimSpace(slug)).First(&post).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrPostNotFound
+		}
+		return nil, err
+	}
+	return &post, nil
+}
+
+// List 条件分页查询文章列表
+func (d *PostDAO) List(q PostQuery) ([]Post, int64, error) {
+	db, err := d.session()
+	if err != nil {
+		return nil, 0, err
+	}
+	page, pageSize := normalizePagination(q.Page, q.PageSize)
+
+	tx := db.Model(&Post{})
+	if q.Status == PostStatusDraft || q.Status == PostStatusPublished {
+		tx = tx.Where("status = ?", q.Status)
+	}
+	if q.AuthorID > 0 {
+		tx = tx.Where("author_id = ?", q.AuthorID)
+	}
+	if kw := strings.TrimSpace(q.Keyword); kw != "" {
+		like := "%" + escapeLike(kw) + "%"
+		tx = tx.Where("title LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\'", like, like, like)
+	}
+	if tag := strings.TrimSpace(q.Tag); tag != "" {
+		tx = tx.Where("id IN (SELECT post_id FROM post_tags WHERE tag_id IN (SELECT id FROM tags WHERE slug = ? OR name = ?))", tag, tag)
+	}
+
+	var total int64
+	if err := tx.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+
+	switch strings.ToLower(strings.TrimSpace(q.Sort)) {
+	case PostSortViews:
+		tx = tx.Order("view_count DESC, id DESC")
+	case PostSortOldest:
+		tx = tx.Order("COALESCE(published_at, created_at) ASC, id ASC")
+	default:
+		tx = tx.Order("COALESCE(published_at, created_at) DESC, id DESC")
+	}
+
+	list := make([]Post, 0, pageSize)
+	if err := tx.Preload("Tags").Offset((page - 1) * pageSize).Limit(pageSize).Find(&list).Error; err != nil {
+		return nil, 0, err
+	}
+	return list, total, nil
+}
+
+// Latest 取最新若干篇已发布文章（可排除指定文章，用于“相关文章”）
+func (d *PostDAO) Latest(limit int, excludeID uint) ([]Post, error) {
+	db, err := d.session()
+	if err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = defaultPostPageSize
+	}
+	if limit > maxPostPageSize {
+		limit = maxPostPageSize
+	}
+	tx := db.Preload("Tags").Where("status = ?", PostStatusPublished)
+	if excludeID > 0 {
+		tx = tx.Where("id <> ?", excludeID)
+	}
+	list := make([]Post, 0, limit)
+	if err := tx.Order("COALESCE(published_at, created_at) DESC, id DESC").Limit(limit).Find(&list).Error; err != nil {
+		return nil, err
+	}
+	return list, nil
+}
+
+// IncrementViews 阅读量 +1
+func (d *PostDAO) IncrementViews(id uint) error {
+	db, err := d.session()
+	if err != nil {
+		return err
+	}
+	res := db.Model(&Post{}).Where("id = ?", id).UpdateColumn("view_count", gorm.Expr("view_count + 1"))
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return ErrPostNotFound
+	}
+	return nil
+}
+
+// CountByStatus 统计某状态的文章数，status 为空表示全部
+func (d *PostDAO) CountByStatus(status string) (int64, error) {
+	db, err := d.session()
+	if err != nil {
+		return 0, err
+	}
+	tx := db.Model(&Post{})
+	if status == PostStatusDraft || status == PostStatusPublished {
+		tx = tx.Where("status = ?", status)
+	}
+	var total int64
+	if err := tx.Count(&total).Error; err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
+// SlugExists 判断 slug 是否已被占用
+func (d *PostDAO) SlugExists(slug string, excludeID uint) (bool, error) {
+	db, err := d.session()
+	if err != nil {
+		return false, err
+	}
+	var count int64
+	tx := db.Model(&Post{}).Where("slug = ?", strings.TrimSpace(slug))
+	if excludeID > 0 {
+		tx = tx.Where("id <> ?", excludeID)
+	}
+	if err := tx.Count(&count).Error; err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+// ---------------------------------------------------------------------------
+// 标签
+// ---------------------------------------------------------------------------
+
+// ListTags 全部标签
+func (d *PostDAO) ListTags() ([]Tag, error) {
+	db, err := d.session()
+	if err != nil {
+		return nil, err
+	}
+	tags := make([]Tag, 0)
+	if err := db.Order("name ASC").Find(&tags).Error; err != nil {
+		return nil, err
+	}
+	return tags, nil
+}
+
+// ListTagsWithCount 带文章数量的标签列表（按数量倒序）
+func (d *PostDAO) ListTagsWithCount() ([]TagWithCount, error) {
+	db, err := d.session()
+	if err != nil {
+		return nil, err
+	}
+	rows := make([]TagWithCount, 0)
+	err = db.Table("tags").
+		Select("tags.id AS id, tags.name AS name, tags.slug AS slug, COUNT(posts.id) AS post_count").
+		Joins("LEFT JOIN post_tags ON post_tags.tag_id = tags.id").
+		Joins("LEFT JOIN posts ON posts.id = post_tags.post_id AND posts.deleted_at IS NULL").
+		Group("tags.id, tags.name, tags.slug").
+		Order("post_count DESC, tags.name ASC").
+		Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+// ReplacePostTags 用标签名集合整体替换某篇文章的标签
+func (d *PostDAO) ReplacePostTags(postID uint, names []string) error {
+	db, err := d.session()
+	if err != nil {
+		return err
+	}
+	return db.Transaction(func(tx *gorm.DB) error {
+		var post Post
+		if err := tx.First(&post, postID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrPostNotFound
+			}
+			return err
+		}
+		if len(names) == 0 {
+			return tx.Model(&Post{}).Where("id = ?", postID).Association("Tags").Clear()
+		}
+		input := make([]Tag, 0, len(names))
+		for _, n := range names {
+			input = append(input, Tag{Name: n})
+		}
+		tags, err := d.resolveTags(tx, input)
+		if err != nil {
+			return err
+		}
+		return tx.Model(&Post{}).Where("id = ?", postID).Association("Tags").Replace(tags)
+	})
+}
+
+// resolveTags 按名称去重并落库，返回最终标签集合
+func (d *PostDAO) resolveTags(tx *gorm.DB, input []Tag) ([]Tag, error) {
+	result := make([]Tag, 0, len(input))
+	seen := make(map[string]bool, len(input))
+	for _, item := range input {
+		name := strings.TrimSpace(item.Name)
+		if name == "" {
+			continue
+		}
+		key := strings.ToLower(name)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		tag, err := d.findOrCreateTag(tx, name)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, tag)
+	}
+	return result, nil
+}
+
+// findOrCreateTag 按名称查找标签，不存在则创建（slug 自动去重）
+func (d *PostDAO) findOrCreateTag(tx *gorm.DB, name string) (Tag, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return Tag{}, ErrEmptyTagName
+	}
+	var tag Tag
+	err := tx.Where("name = ?", name).First(&tag).Error
+	if err == nil {
+		return tag, nil
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return Tag{}, err
+	}
+
+	base := Slugify(name)
+	slug := base
+	for i := 0; i < slugSuffixLimit; i++ {
+		if i > 0 {
+			slug = fmt.Sprintf("%s-%d", base, i+1)
+		}
+		var count int64
+		if err := tx.Model(&Tag{}).Where("slug = ?", slug).Count(&count).Error; err != nil {
+			return Tag{}, err
+		}
+		if count == 0 {
+			break
+		}
+		if i == slugSuffixLimit-1 {
+			return Tag{}, ErrSlugExists
+		}
+	}
+
+	tag = Tag{Name: name, Slug: slug}
+	if err := tx.Create(&tag).Error; err != nil {
+		return Tag{}, err
+	}
+	return tag, nil
+}
+
+// ---------------------------------------------------------------------------
+// 评论
+// ---------------------------------------------------------------------------
+
+// ListComments 分页查询某篇文章的评论
+func (d *PostDAO) ListComments(postID uint, page, pageSize int) ([]Comment, int64, error) {
+	db, err := d.session()
+	if err != nil {
+		return nil, 0, err
+	}
+	page, pageSize = normalizePagination(page, pageSize)
+
+	var total int64
+	if err := db.Model(&Comment{}).Where("post_id = ?", postID).Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	list := make([]Comment, 0, pageSize)
+	if err := db.Where("post_id = ?", postID).
+		Order("created_at ASC, id ASC").
+		Offset((page - 1) * pageSize).
+		Limit(pageSize).
+		Find(&list).Error; err != nil {
+		return nil, 0, err
+	}
+	return list, total, nil
+}
+
+// CreateComment 新增评论并同步文章评论数
+func (d *PostDAO) CreateComment(comment *Comment) error {
+	if comment == nil {
+		return ErrInvalidPost
+	}
+	if strings.TrimSpace(comment.Content) == "" {
+		return ErrEmptyCommentBody
+	}
+	if comment.PostID == 0 {
+		return ErrInvalidPost
+	}
+	db, err := d.session()
+	if err != nil {
+		return err
+	}
+	comment.Content = strings.TrimSpace(comment.Content)
+	comment.Nickname = strings.TrimSpace(comment.Nickname)
+
+	return db.Transaction(func(tx *gorm.DB) error {
+		var post Post
+		if err := tx.First(&post, comment.PostID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrPostNotFound
+			}
+			return err
+		}
+		if err := tx.Create(comment).Error; err != nil {
+			return err
+		}
+		return tx.Model(&Post{}).Where("id = ?", comment.PostID).
+			UpdateColumn("comment_count", gorm.Expr("comment_count + 1")).Error
+	})
+}
+
+// DeleteComment 删除评论并回退文章评论数
+func (d *PostDAO) DeleteComment(id uint) error {
+	db, err := d.session()
+	if err != nil {
+		return err
+	}
+	return db.Transaction(func(tx *gorm.DB) error {
+		var comment Comment
+		if err := tx.First(&comment, id).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrCommentNotFound
+			}
+			return err
+		}
+		if err := tx.Where("id = ?", id).Delete(&Comment{}).Error; err != nil {
+			return err
+		}
+		return tx.Model(&Post{}).Where("id = ?", comment.PostID).
+			UpdateColumn("comment_count", gorm.Expr("CASE WHEN comment_count - 1 < 0 THEN 0 ELSE comment_count - 1 END")).Error
+	})
+}
+
+// CountComments 统计某篇文章的评论数
+func (d *PostDAO) CountComments(postID uint) (int64, error) {
+	db, err := d.session()
+	if err != nil {
+		return 0, err
+	}
+	var total int64
+	if err := db.Model(&Comment{}).Where("post_id = ?", postID).Count(&total).Error; err != nil {
+		return 0, err
+	}
+	return total, nil
 }
 
 // ---------------------------------------------------------------------------
 // 工具函数
 // ---------------------------------------------------------------------------
 
-// IsValidPostStatus 判断状态是否为受支持取值。
-func IsValidPostStatus(status string) bool {
-	switch status {
-	case PostStatusDraft, PostStatusPublished, PostStatusArchived:
-		return true
-	default:
-		return false
-	}
-}
+var slugSeparator = regexp.MustCompile(`-{2,}`)
 
-// SplitTags 将存储用标签字符串切分为去重后的切片。
-func SplitTags(raw string) []string {
-	parts := strings.Split(raw, TagSeparator)
-	tags := make([]string, 0, len(parts))
-	seen := make(map[string]struct{}, len(parts))
-	for _, part := range parts {
-		tag := strings.TrimSpace(part)
-		if tag == "" {
-			continue
-		}
-		if _, ok := seen[tag]; ok {
-			continue
-		}
-		seen[tag] = struct{}{}
-		tags = append(tags, tag)
-	}
-	return tags
-}
-
-// JoinTags 将标签切片序列化为存储字符串（去空、去重）。
-func JoinTags(tags []string) string {
-	if len(tags) == 0 {
-		return ""
-	}
-	seen := make(map[string]struct{}, len(tags))
-	parts := make([]string, 0, len(tags))
-	for _, tag := range tags {
-		tag = strings.TrimSpace(tag)
-		if tag == "" {
-			continue
-		}
-		if _, ok := seen[tag]; ok {
-			continue
-		}
-		seen[tag] = struct{}{}
-		parts = append(parts, tag)
-	}
-	return strings.Join(parts, TagSeparator)
-}
-
-// normalize 归一化分页与排序参数。
-func (q PostQuery) normalize() (PostQuery, error) {
-	out := q
-	out.Keyword = strings.TrimSpace(q.Keyword)
-	out.Tag = strings.TrimSpace(q.Tag)
-	if out.Status != "" && !IsValidPostStatus(out.Status) {
-		return out, fmt.Errorf("%w: %s", ErrInvalidPostStatus, out.Status)
-	}
-	if out.Page < 1 {
-		out.Page = 1
-	}
-	if out.PageSize < 1 {
-		out.PageSize = DefaultPageSize
-	}
-	if out.PageSize > MaxPageSize {
-		out.PageSize = MaxPageSize
-	}
-	switch strings.ToLower(strings.TrimSpace(out.OrderBy)) {
-	case "updated_at", "published_at", "view_count", "id":
-		out.OrderBy = strings.ToLower(strings.TrimSpace(out.OrderBy))
-	case "", "created_at":
-		out.OrderBy = "created_at"
-	default:
-		return out, fmt.Errorf("%w: unsupported order_by %s", ErrInvalidPostInput, out.OrderBy)
-	}
-	return out, nil
-}
-
-// offset 返回当前页的偏移量。
-func (q PostQuery) offset() int {
-	return (q.Page - 1) * q.PageSize
-}
-
-// flexTime 兼容不同 SQLite 驱动返回的时间类型（time.Time / []byte / string）。
-type flexTime struct {
-	t     time.Time
-	valid bool
-}
-
-// Scan 实现 sql.Scanner。
-func (f *flexTime) Scan(src interface{}) error {
-	switch value := src.(type) {
-	case nil:
-		f.t = time.Time{}
-		f.valid = false
-		return nil
-	case time.Time:
-		f.t = value
-		f.valid = true
-		return nil
-	case []byte:
-		return f.parse(string(value))
-	case string:
-		return f.parse(value)
-	default:
-		return fmt.Errorf("dao: unsupported time source type %T", src)
-	}
-}
-
-func (f *flexTime) parse(raw string) error {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		f.t = time.Time{}
-		f.valid = false
-		return nil
-	}
-	layouts := []string{
-		time.RFC3339Nano,
-		time.RFC3339,
-		"2006-01-02 15:04:05.999999999-07:00",
-		"2006-01-02T15:04:05Z07:00",
-		"2006-01-02 15:04:05",
-		"2006-01-02 15:04:05",
-		"2006-01-02",
-	}
-	for _, layout := range layouts {
-		if parsed, err := time.Parse(layout, raw); err == nil {
-			f.t = parsed
-			f.valid = true
-			return nil
+// Slugify 将任意标题转换为 URL 友好的 slug（仅保留 ASCII 字母数字）
+func Slugify(input string) string {
+	src := strings.ToLower(strings.TrimSpace(input))
+	var b strings.Builder
+	b.Grow(len(src))
+	for _, r := range src {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		} else if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune('-')
+		} else {
+			b.WriteRune('-')
 		}
 	}
-	return fmt.Errorf("dao: cannot parse time value %q", raw)
-}
-
-// Value 实现 driver.Valuer。
-func (f flexTime) Value() (interface{}, error) {
-	if !f.valid {
-		return nil, nil
-	}
-	return f.t, nil
-}
-
-// Time 返回解析后的时间。
-func (f flexTime) Time() time.Time { return f.t }
-
-// Valid 返回是否解析成功。
-func (f flexTime) Valid() bool { return f.valid }
-
-// ---------------------------------------------------------------------------
-// DAO
-// ---------------------------------------------------------------------------
-
-// PostDAO 文章数据访问对象。
-type PostDAO struct {
-	db *sql.DB
-}
-
-// NewPostDAO 创建文章 DAO。
-func NewPostDAO(db *sql.DB) *PostDAO {
-	return &PostDAO{db: db}
-}
-
-var (
-	postDAOOnce sync.Once
-	postDAORef  *PostDAO
-	postDAOMu   sync.RWMutex
-)
-
-// InitPostDAO 注入全局默认 DAO 实例（幂等，重复调用以首次注入为准）。
-func InitPostDAO(db *sql.DB) *PostDAO {
-	postDAOOnce.Do(func() {
-		postDAORef = NewPostDAO(db)
-	})
-	postDAOMu.RLock()
-	defer postDAOMu.RUnlock()
-	return postDAORef
-}
-
-// DefaultPostDAO 返回全局默认 DAO 实例，未初始化时返回 nil。
-func DefaultPostDAO() *PostDAO {
-	postDAOMu.RLock()
-	defer postDAOMu.RUnlock()
-	return postDAORef
-}
-
-// handle 返回底层连接，未初始化时返回 ErrDAOUnavailable。
-func (d *PostDAO) handle() (*sql.DB, error) {
-	if d == nil || d.db == nil {
-		return nil, ErrDAOUnavailable
-	}
-	return d.db, nil
-}
-
-// Migrate 创建文章表及索引（幂等）。
-func (d *PostDAO) Migrate(ctx context.Context) error {
-	db, err := d.handle()
-	if err != nil {
-		return err
-	}
-	statements := []string{
-		"CREATE TABLE IF NOT EXISTS " + PostTable + " ("
-			"id INTEGER PRIMARY KEY AUTOINCREMENT,"
-			"title TEXT NOT NULL,"
-			"slug TEXT NOT NULL UNIQUE,"\n			"summary TEXT NOT NULL DEFAULT '',"
-			"content TEXT NOT NULL DEFAULT '',"
-			"cover_image TEXT NOT NULL DEFAULT '',"
-			"tags TEXT NOT NULL DEFAULT '',"
-			"status TEXT NOT NULL DEFAULT '" + PostStatusDraft + "',"
-			"view_count INTEGER NOT NULL DEFAULT 0,"
-			"published_at DATETIME,"
-			"created_at DATETIME NOT NULL,"
-			"updated_at DATETIME NOT NULL"
-		")",
-		"CREATE INDEX IF NOT EXISTS idx_posts_status ON " + PostTable + " (status)",
-		"CREATE INDEX IF NOT EXISTS idx_posts_created_at ON " + PostTable + " (created_at)",
-		"CREATE INDEX IF NOT EXISTS idx_posts_slug ON " + PostTable + " (slug)",
-	}
-	for _, stmt := range statements {
-		if _, err := db.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("dao: migrate posts failed: %w", err)
-		}
-	}
-	return nil
-}
-
-// Create 新增文章，成功后回填自增 ID。
-func (d *PostDAO) Create(ctx context.Context, post *Post) error {
-	db, err := d.handle()
-	if err != nil {
-		return err
-	}
-	if post == nil {
-		return fmt.Errorf("%w: post is nil", ErrInvalidPostInput)
-	}
-
-	now := time.Now()
-	if post.Status == "" {
-		post.Status = PostStatusDraft
-	}
-	if err := post.Validate(); err != nil {
-		return err
-	}
-	if post.CreatedAt.IsZero() {
-		post.CreatedAt = now
-	}
-	if post.UpdatedAt.IsZero() {
-		post.UpdatedAt = now
-	}
-	if post.Status == PostStatusPublished && post.PublishedAt == nil {
-		post.PublishedAt = &now
-	}
-
-	query := "INSERT INTO " + PostTable + " (title, slug, summary, content, cover_image, tags, status, view_count, published_at, created_at, updated_at)" +
-		" VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-
-	var published interface{}
-	if post.PublishedAt != nil {
-		published = *post.PublishedAt
-	}
-
-	result, err := db.ExecContext(ctx, query,
-		post.Title,
-		post.Slug,
-		post.Summary,
-		post.Content,
-		post.CoverImage,
-		JoinTags(post.Tags),
-		post.Status,
-		post.ViewCount,
-		published,
-		post.CreatedAt,
-		post.UpdatedAt,
-	)
-	if err != nil {
-		if isUniqueConstraintError(err) {
-			return fmt.Errorf("%w: %s", ErrPostSlugExists, post.Slug)
-		}
-		return fmt.Errorf("dao: create post failed: %w", err)
-	}
-
-	id, err := result.LastInsertId()
-	if err == nil && id > 0 {
-		post.ID = id
-	}
-	return nil
-}
-
-// Update 全量更新文章可变字段。
-func (d *PostDAO) Update(ctx context.Context, post *Post) error {
-	db, err := d.handle()
-	if err != nil {
-		return err
-	}
-	if post == nil || post.ID <= 0 {
-		return fmt.Errorf("%w: valid post id is required", ErrInvalidPostInput)
-	}
-	if post.Status == "" {
-		post.Status = PostStatusDraft
-	}
-	if err := post.Validate(); err != nil {
-		return err
-	}
-
-	query := "UPDATE " + PostTable + " SET title = ?, slug = ?, summary = ?, content = ?, cover_image = ?, tags = ?, status = ?, published_at = ?, updated_at = ? WHERE id = ?"
-
-	var published interface{}
-	if post.PublishedAt != nil {
-		published = *post.PublishedAt
-	}
-	if post.UpdatedAt.IsZero() {
-		post.UpdatedAt = time.Now()
-	}
-
-	result, err := db.ExecContext(ctx, query,
-		post.Title,
-		post.Slug,
-		post.Summary,
-		post.Content,
-		post.CoverImage,
-		JoinTags(post.Tags),
-		post.Status,
-		published,
-		post.UpdatedAt,
-		post.ID,
-	)
-	if err != nil {
-		if isUniqueConstraintError(err) {
-			return fmt.Errorf("%w: %s", ErrPostSlugExists, post.Slug)
-		}
-		return fmt.Errorf("dao: update post failed: %w", err)
-	}
-
-	affected, err := result.RowsAffected()
-	if err == nil && affected == 0 {
-		return ErrPostNotFound
-	}
-	return nil
-}
-
-// Patch 按 PostPatch 部分更新文章字段。
-func (d *PostDAO) Patch(ctx context.Context, id int64, patch PostPatch) error {
-	db, err := d.handle()
-	if err != nil {
-		return err
-	}
-	if id <= 0 {
-		return fmt.Errorf("%w: valid post id is required", ErrInvalidPostInput)
-	}
-	if patch.IsEmpty() {
-		return nil
-	}
-
-	sets := make([]string, 0, 9)
-	args := make([]interface{}, 0, 10)
-
-	if patch.Title != nil {
-		sets = append(sets, "title = ?")
-		args = append(args, *patch.Title)
-	}
-	if patch.Slug != nil {
-		sets = append(sets, "slug = ?")
-		args = append(args, *patch.Slug)
-	}
-	if patch.Summary != nil {
-		sets = append(sets, "summary = ?")
-		args = append(args, *patch.Summary)
-	}
-	if patch.Content != nil {
-		sets = append(sets, "content = ?")
-		args = append(args, *patch.Content)
-	}
-	if patch.CoverImage != nil {
-		sets = append(sets, "cover_image = ?")
-		args = append(args, *patch.CoverImage)
-	}
-	if patch.Tags != nil {
-		sets = append(sets, "tags = ?")
-		args = append(args, JoinTags(*patch.Tags))
-	}
-	if patch.Status != nil {
-		if !IsValidPostStatus(*patch.Status) {
-			return fmt.Errorf("%w: %s", ErrInvalidPostStatus, *patch.Status)
-		}
-		sets = append(sets, "status = ?")
-		args = append(args, *patch.Status)
-	}
-	if patch.PublishedAt != nil {
-		sets = append(sets, "published_at = ?")
-		args = append(args, *patch.PublishedAt)
-	}
-
-	sets = append(sets, "updated_at = ?")
-	args = append(args, time.Now())
-	args = append(args, id)
-
-	query := "UPDATE " + PostTable + " SET " + strings.Join(sets, ", ") + " WHERE id = ?"
-
-	result, err := db.ExecContext(ctx, query, args...)
-	if err != nil {
-		if isUniqueConstraintError(err) {
-			return ErrPostSlugExists
-		}
-		return fmt.Errorf("dao: patch post failed: %w", err)
-	}
-
-	affected, err := result.RowsAffected()
-	if err == nil && affected == 0 {
-		return ErrPostNotFound
-	}
-	return nil
-}
-
-// Delete 删除文章。
-func (d *PostDAO) Delete(ctx context.Context, id int64) error {
-	db, err := d.handle()
-	if err != nil {
-		return err
-	}
-	if id <= 0 {
-		return fmt.Errorf("%w: valid post id is required", ErrInvalidPostInput)
-	}
-
-	result, err := db.ExecContext(ctx, "DELETE FROM "+PostTable+" WHERE id = ?", id)
-	if err != nil {
-		return fmt.Errorf("dao: delete post failed: %w", err)
-	}
-	affected, err := result.RowsAffected()
-	if err == nil && affected == 0 {
-		return ErrPostNotFound
-	}
-	return nil
-}
-
-// GetByID 按主键查询文章。
-func (d *PostDAO) GetByID(ctx context.Context, id int64) (*Post, error) {
-	db, err := d.handle()
-	if err != nil {
-		return nil, err
-	}
-	if id <= 0 {
-		return nil, fmt.Errorf("%w: valid post id is required", ErrInvalidPostInput)
-	}
-
-	query := "SELECT " + postSelectColumns + " FROM " + PostTable + " WHERE id = ? LIMIT 1"
-	row := db.QueryRowContext(ctx, query, id)
-
-	post, err := scanPost(row)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, ErrPostNotFound
-		}
-		return nil, fmt.Errorf("dao: get post by id failed: %w", err)
-	}
-	return &post, nil
-}
-
-// GetBySlug 按 slug 查询文章。
-func (d *PostDAO) GetBySlug(ctx context.Context, slug string) (*Post, error) {
-	db, err := d.handle()
-	if err != nil {
-		return nil, err
-	}
-	slug = strings.TrimSpace(slug)
+	slug := slugSeparator.ReplaceAllString(b.String(), "-")
+	slug = strings.Trim(slug, "-")
 	if slug == "" {
-		return nil, fmt.Errorf("%w: slug is required", ErrInvalidPostInput)
+		slug = "post-" + strconv.FormatInt(time.Now().UnixNano(), 36)
 	}
+	if len(slug) > maxSlugLength {
+		slug = strings.Trim(slug[:maxSlugLength], "-")
+	}
+	return slug
+}
 
-	query := "SELECT " + postSelectColumns + " FROM " + PostTable + " WHERE slug = ? LIMIT 1"
-	row := db.QueryRowContext(ctx, query, slug)
-
-	post, err := scanPost(row)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, ErrPostNotFound
+// uniqueSlug 保证 slug 唯一，冲突时追加 -2 / -3 ... 后缀
+func (d *PostDAO) uniqueSlug(db *gorm.DB, base string, excludeID uint) (string, error) {
+	base = strings.TrimSpace(base)
+	if base == "" {
+		base = Slugify("post")
+	}
+	slug := base
+	for i := 0; i < slugSuffixLimit; i++ {
+		if i > 0 {
+			slug = fmt.Sprintf("%s-%d", base, i+1)
 		}
-		return nil, fmt.Errorf("dao: get post by slug failed: %w", err)
-	}
-	return &post, nil
-}
-
-// ExistsSlug 判断 slug 是否已被占用，excludeID > 0 时排除自身。
-func (d *PostDAO) ExistsSlug(ctx context.Context, slug string, excludeID int64) (bool, error) {
-	db, err := d.handle()
-	if err != nil {
-		return false, err
-	}
-	slug = strings.TrimSpace(slug)
-	if slug == "" {
-		return false, fmt.Errorf("%w: slug is required", ErrInvalidPostInput)
-	}
-
-	query := "SELECT COUNT(1) FROM " + PostTable + " WHERE slug = ?"
-	args := []interface{}{slug}
-	if excludeID > 0 {
-		query += " AND id <> ?"
-		args = append(args, excludeID)
-	}
-
-	var count int64
-	if err := db.QueryRowContext(ctx, query, args...).Scan(&count); err != nil {
-		return false, fmt.Errorf("dao: exists slug failed: %w", err)
-	}
-	return count > 0, nil
-}
-
-// List 分页查询文章列表。
-func (d *PostDAO) List(ctx context.Context, q PostQuery) (*PostList, error) {
-	db, err := d.handle()
-	if err != nil {
-		return nil, err
-	}
-
-	normalized, err := q.normalize()
-	if err != nil {
-		return nil, err
-	}
-
-	where := []string{"1 = 1"}
-	args := make([]interface{}, 0, 6)
-
-	if normalized.Keyword != "" {
-		like := "%" + normalized.Keyword + "%"
-		where = append(where, "(title LIKE ? OR summary LIKE ? OR content LIKE ?)")
-		args = append(args, like, like, like)
-	}
-	if normalized.Status != "" {
-		where = append(where, "status = ?")
-		args = append(args, normalized.Status)
-	}
-	if normalized.Tag != "" {
-		where = append(where, "(',' || tags || ',' LIKE ?)")
-		args = append(args, "%"+TagSeparator+normalized.Tag+TagSeparator+"%")
-	}
-
-	whereClause := strings.Join(where, " AND ")
-
-	var total int64
-	countQuery := "SELECT COUNT(1) FROM " + PostTable + " WHERE " + whereClause
-	if err := db.QueryRowContext(ctx, countQuery, args...).Scan(&total); err != nil {
-		return nil, fmt.Errorf("dao: count posts failed: %w", err)
-	}
-
-	list := &PostList{
-		Total:    total,
-		Page:     normalized.Page,
-		PageSize: normalized.PageSize,
-		Items:    make([]Post, 0, normalized.PageSize),
-	}
-	if total == 0 {
-		return list, nil
-	}
-
-	direction := "ASC"
-	if normalized.Desc {
-		direction = "DESC"
-	}
-
-	listQuery := "SELECT " + postSelectColumns + " FROM " + PostTable +
-		" WHERE " + whereClause +
-		" ORDER BY " + normalized.OrderBy + " " + direction + ", id DESC" +
-		" LIMIT ? OFFSET ?"
-
-	listArgs := append(append([]interface{}{}, args...), normalized.PageSize, normalized.offset())
-	rows, err := db.QueryContext(ctx, listQuery, listArgs...)
-	if err != nil {
-		return nil, fmt.Errorf("dao: list posts failed: %w", err)
-	}
-	defer rows.Close()
-
-	for rows.Next() {
-		post, err := scanPost(rows)
-		if err != nil {
-			return nil, fmt.Errorf("dao: scan post failed: %w", err)
+		var count int64
+		q := db.Model(&Post{}).Where("slug = ?", slug)
+		if excludeID > 0 {
+			q = q.Where("id <> ?", excludeID)
 		}
-		list.Items = append(list.Items, post)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("dao: iterate posts failed: %w", err)
-	}
-	return list, nil
-}
-
-// ListByStatus 按状态查询文章（按创建时间倒序）。
-func (d *PostDAO) ListByStatus(ctx context.Context, status string, limit int) ([]Post, error) {
-	return d.List(ctx, PostQuery{
-		Status:   status,
-		Page:     1,
-		PageSize: limit,
-		OrderBy:  "created_at",
-		Desc:     true,
-	})
-}
-
-// UpdateStatus 更新文章状态，首次发布时自动写入 published_at。
-func (d *PostDAO) UpdateStatus(ctx context.Context, id int64, status string) error {
-	db, err := d.handle()
-	if err != nil {
-		return err
-	}
-	if id <= 0 {
-		return fmt.Errorf("%w: valid post id is required", ErrInvalidPostInput)
-	}
-	if !IsValidPostStatus(status) {
-		return fmt.Errorf("%w: %s", ErrInvalidPostStatus, status)
-	}
-
-	query := "UPDATE " + PostTable + " SET status = ?, published_at = COALESCE(published_at, ?), updated_at = ? WHERE id = ?"
-	result, err := db.ExecContext(ctx, query, status, time.Now(), time.Now(), id)
-	if err != nil {
-		return fmt.Errorf("dao: update post status failed: %w", err)
-	}
-	affected, err := result.RowsAffected()
-	if err == nil && affected == 0 {
-		return ErrPostNotFound
-	}
-	return nil
-}
-
-// IncrementViewCount 浏览量 +1。
-func (d *PostDAO) IncrementViewCount(ctx context.Context, id int64) error {
-	db, err := d.handle()
-	if err != nil {
-		return err
-	}
-	if id <= 0 {
-		return fmt.Errorf("%w: valid post id is required", ErrInvalidPostInput)
-	}
-
-	result, err := db.ExecContext(ctx, "UPDATE "+PostTable+" SET view_count = view_count + 1 WHERE id = ?", id)
-	if err != nil {
-		return fmt.Errorf("dao: increment view count failed: %w", err)
-	}
-	affected, err := result.RowsAffected()
-	if err == nil && affected == 0 {
-		return ErrPostNotFound
-	}
-	return nil
-}
-
-// CountByStatus 统计各状态文章数量。
-func (d *PostDAO) CountByStatus(ctx context.Context) (map[string]int64, error) {
-	db, err := d.handle()
-	if err != nil {
-		return nil, err
-	}
-
-	rows, err := db.QueryContext(ctx, "SELECT status, COUNT(1) FROM "+PostTable+" GROUP BY status")
-	if err != nil {
-		return nil, fmt.Errorf("dao: count posts by status failed: %w", err)
-	}
-	defer rows.Close()
-
-	counts := map[string]int64{
-		PostStatusDraft:     0,
-		PostStatusPublished: 0,
-		PostStatusArchived:  0,
-	}
-	for rows.Next() {
-		var (
-			status string
-			count  int64
-		)
-		if err := rows.Scan(&status, &count); err != nil {
-			return nil, fmt.Errorf("dao: scan post status count failed: %w", err)
+		if err := q.Count(&count).Error; err != nil {
+			return "", err
 		}
-		counts[status] = count
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("dao: iterate post status count failed: %w", err)
-	}
-	return counts, nil
-}
-
-// ListTags 聚合所有标签及其文章数量（按数量倒序，其次按标签名升序）。
-func (d *PostDAO) ListTags(ctx context.Context) ([]TagCount, error) {
-	db, err := d.handle()
-	if err != nil {
-		return nil, err
-	}
-
-	rows, err := db.QueryContext(ctx, "SELECT tags FROM "+PostTable+" WHERE tags <> ''")
-	if err != nil {
-		return nil, fmt.Errorf("dao: list tags failed: %w", err)
-	}
-	defer rows.Close()
-
-	counts := make(map[string]int64)
-	for rows.Next() {
-		var raw string
-		if err := rows.Scan(&raw); err != nil {
-			return nil, fmt.Errorf("dao: scan tags failed: %w", err)
-		}
-		for _, tag := range SplitTags(raw) {
-			counts[tag]++
+		if count == 0 {
+			return slug, nil
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("dao: iterate tags failed: %w", err)
-	}
-
-	result := make([]TagCount, 0, len(counts))
-	for tag, count := range counts {
-		result = append(result, TagCount{Tag: tag, Count: count})
-	}
-	sort.Slice(result, func(i, j int) bool {
-		if result[i].Count == result[j].Count {
-			return result[i].Tag < result[j].Tag
-		}
-		return result[i].Count > result[j].Count
-	})
-	return result, nil
+	return "", ErrSlugExists
 }
 
-// ---------------------------------------------------------------------------
-// 内部辅助
-// ---------------------------------------------------------------------------
-
-// rowScanner 抽象 *sql.Row 与 *sql.Rows 的公共 Scan 能力。
-type rowScanner interface {
-	Scan(dest ...interface{}) error
+// normalizePagination 规整分页参数
+func normalizePagination(page, pageSize int) (int, int) {
+	if page <= 0 {
+		page = 1
+	}
+	if pageSize <= 0 {
+		pageSize = defaultPostPageSize
+	}
+	if pageSize > maxPostPageSize {
+		pageSize = maxPostPageSize
+	}
+	return page, pageSize
 }
 
-func scanPost(scanner rowScanner) (Post, error) {
-	var (
-		post                                            Post
-		summary, content, coverImage, tags, status     sql.NullString
-		published, createdAt, updatedAt                flexTime
-	)
-
-	err := scanner.Scan(
-		&post.ID,
-		&post.Title,
-		&post.Slug,
-		&summary,
-		&content,
-		&coverImage,
-		&tags,
-		&status,
-		&post.ViewCount,
-		&published,
-		&createdAt,
-		&updatedAt,
-	)
-	if err != nil {
-		return Post{}, err
-	}
-
-	post.Summary = summary.String
-	post.Content = content.String
-	post.CoverImage = coverImage.String
-	post.Tags = SplitTags(tags.String)
-
-	if status.Valid && strings.TrimSpace(status.String) != "" {
-		post.Status = strings.TrimSpace(status.String)
-	} else {
-		post.Status = PostStatusDraft
-	}
-
-	if published.Valid {
-		value := published.Time()
-		post.PublishedAt = &value
-	}
-	if createdAt.Valid {
-		post.CreatedAt = createdAt.Time()
-	}
-	if updatedAt.Valid {
-		post.UpdatedAt = updatedAt.Time()
-	}
-	return post, nil
-}
-
-// isUniqueConstraintError 判断错误是否为唯一约束冲突（兼容常见 SQLite 驱动）。
-func isUniqueConstraintError(err error) bool {
-	if err == nil {
-		return false
-	}
-	message := strings.ToLower(err.Error())
-	return strings.Contains(message, "unique constraint failed") ||
-		strings.Contains(message, "constraint failed: unique") ||
-		strings.Contains(message, "uniqueness constraint") ||
-		strings.Contains(message, "duplicate entry") ||
-		strings.Contains(message, "sqlite_constraint_unique")
+// escapeLike 转义 LIKE 通配符，避免用户输入影响匹配
+func escapeLike(input string) string {
+	replacer := strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_")
+	return replacer.Replace(input)
 }

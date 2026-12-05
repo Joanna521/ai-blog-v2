@@ -1,6 +1,9 @@
 package model
 
 import (
+	"errors"
+	"fmt"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
@@ -8,47 +11,60 @@ import (
 	"gorm.io/gorm"
 )
 
-// 文章状态
+// PostStatus 文章发布状态。
+type PostStatus string
+
 const (
-	PostStatusDraft     = "draft"
-	PostStatusPublished = "published"
-	PostStatusArchived  = "archived"
+	PostStatusDraft     PostStatus = "draft"
+	PostStatusPublished PostStatus = "published"
+	PostStatusArchived  PostStatus = "archived"
 )
 
-// 文章来源（人工撰写 / AI 生成）
 const (
-	PostSourceHuman = "human"
-	PostSourceAI    = "ai"
+	// DefaultPostPageSize 文章列表默认分页大小。
+	DefaultPostPageSize = 10
+	// MaxPostPageSize 文章列表允许的最大分页大小。
+	MaxPostPageSize = 100
+
+	// maxPostSlugRunes slug 允许的最大字符数。
+	maxPostSlugRunes = 180
+	// defaultSummaryLen 自动摘要默认长度（字符数）。
+	defaultSummaryLen = 160
 )
 
-// 标签分隔符
-const tagSeparator = ","
+var (
+	// ErrPostTitleRequired 标题为空。
+	ErrPostTitleRequired = errors.New("文章标题不能为空")
+	// ErrPostContentRequired 正文为空。
+	ErrPostContentRequired = errors.New("文章正文不能为空")
+)
 
-// Post 博客文章。
-// Content 字段以 Markdown 原文存储，前端负责渲染；
-// ContentHTML 为渲染后的 HTML，仅在接口返回时填充，不落库。
+// Post 文章实体（Markdown 博客核心模型）。
+//
+// 说明：Author、Tags、Comments 关联的 User / Tag / Comment 结构体
+// 定义在同一个 model 包下的 user.go / tag.go / comment.go 中。
 type Post struct {
-	ID          uint           `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
-	Title       string         `gorm:"column:title;type:varchar(200);not null;index" json:"title"`
-	Slug        string         `gorm:"column:slug;type:varchar(220);uniqueIndex" json:"slug"`
-	Summary     string         `gorm:"column:summary;type:varchar(500);not null;default:''" json:"summary"`
-	Content     string         `gorm:"column:content;type:text;not null" json:"content"`
-	Cover       string         `gorm:"column:cover;type:varchar(500);not null;default:''" json:"cover"`
-	Tags        string         `gorm:"column:tags;type:varchar(500);not null;default:''" json:"tags"`
-	Category    string         `gorm:"column:category;type:varchar(100);not null;default:'';index" json:"category"`
-	Author      string         `gorm:"column:author;type:varchar(100);not null;default:'admin'" json:"author"`
-	Status      string         `gorm:"column:status;type:varchar(20);not null;default:'draft';index" json:"status"`
-	Source      string         `gorm:"column:source;type:varchar(20);not null;default:'human';index" json:"source"`
-	Prompt      string         `gorm:"column:prompt;type:text" json:"prompt"`
-	ViewCount   int64          `gorm:"column:view_count;not null;default:0" json:"view_count"`
-	WordCount   int            `gorm:"column:word_count;not null;default:0" json:"word_count"`
-	PublishedAt *time.Time     `gorm:"column:published_at;index" json:"published_at"`
-	CreatedAt   time.Time      `gorm:"column:created_at;autoCreateTime;index" json:"created_at"`
-	UpdatedAt   time.Time      `gorm:"column:updated_at;autoUpdateTime;index" json:"updated_at"`
-	DeletedAt   gorm.DeletedAt `gorm:"column:deleted_at;index" json:"-"`
+	ID           uint           `gorm:"primaryKey;autoIncrement" json:"id"`
+	Title        string         `gorm:"type:varchar(200);not null;index" json:"title"`
+	Slug         string         `gorm:"type:varchar(200);uniqueIndex" json:"slug"`
+	Summary      string         `gorm:"type:varchar(500)" json:"summary"`
+	Content      string         `gorm:"type:text;not null" json:"content"`
+	ContentHTML  string         `gorm:"type:text" json:"content_html"`
+	CoverImage   string         `gorm:"type:varchar(500)" json:"cover_image"`
+	AuthorID     uint           `gorm:"column:author_id;index;not null;default:0" json:"author_id"`
+	Status       PostStatus     `gorm:"type:varchar(20);not null;index" json:"status"`
+	AllowComment bool           `gorm:"not null;default:true" json:"allow_comment"`
+	IsTop        bool           `gorm:"not null;default:false" json:"is_top"`
+	ViewCount    int64          `gorm:"not null;default:0" json:"view_count"`
+	CommentCount int64          `gorm:"not null;default:0" json:"comment_count"`
+	PublishedAt  *time.Time     `json:"published_at"`
+	CreatedAt    time.Time      `json:"created_at"`
+	UpdatedAt    time.Time      `json:"updated_at"`
+	DeletedAt    gorm.DeletedAt `gorm:"index" json:"-"`
 
-	// ContentHTML 是 Content 经 Markdown 渲染后的结果，非持久化字段。
-	ContentHTML string `gorm:"-" json:"content_html,omitempty"`
+	Author   *User     `gorm:"foreignKey:AuthorID" json:"author,omitempty"`
+	Tags     []Tag     `gorm:"many2many:post_tags;joinForeignKey:PostID;joinReferences:TagID" json:"tags,omitempty"`
+	Comments []Comment `gorm:"foreignKey:PostID" json:"comments,omitempty"`
 }
 
 // TableName 指定表名。
@@ -56,70 +72,48 @@ func (Post) TableName() string {
 	return "posts"
 }
 
-// BeforeCreate 入库前的默认值填充。
-func (p *Post) BeforeCreate(_ *gorm.DB) error {
-	p.normalize()
-	return nil
-}
-
-// BeforeUpdate 更新前的默认值填充。
-func (p *Post) BeforeUpdate(_ *gorm.DB) error {
-	p.normalize()
-	return nil
-}
-
-// normalize 统一处理标题、slug、状态、来源、字数与发布时间。
-func (p *Post) normalize() {
+// BeforeSave 保存前补全 slug / 摘要 / 状态等字段。
+func (p *Post) BeforeSave(_ *gorm.DB) error {
 	p.Title = strings.TrimSpace(p.Title)
 	p.Summary = strings.TrimSpace(p.Summary)
-	p.Cover = strings.TrimSpace(p.Cover)
-	p.Category = strings.TrimSpace(p.Category)
-	p.Author = strings.TrimSpace(p.Author)
-
-	if p.Author == "" {
-		p.Author = "admin"
-	}
 
 	if p.Status == "" {
 		p.Status = PostStatusDraft
 	}
-	if !isValidStatus(p.Status) {
-		p.Status = PostStatusDraft
-	}
 
-	if p.Source == "" {
-		p.Source = PostSourceHuman
-	}
-	if p.Source != PostSourceAI {
-		p.Source = PostSourceHuman
-	}
-
-	p.Slug = strings.TrimSpace(p.Slug)
 	if p.Slug == "" {
-		p.Slug = Slugify(p.Title)
-	}
-	if p.Slug == "" {
-		p.Slug = "post-" + time.Now().Format("20060102150405")
+		p.EnsureSlug()
 	}
 
-	p.WordCount = CountWords(p.Content)
+	if p.Summary == "" && p.Content != "" {
+		p.Summary = Summarize(p.Content, defaultSummaryLen)
+	}
 
 	if p.Status == PostStatusPublished && p.PublishedAt == nil {
 		now := time.Now()
 		p.PublishedAt = &now
 	}
-	if p.Status != PostStatusPublished {
-		p.PublishedAt = nil
-	}
+
+	return nil
 }
 
-func isValidStatus(status string) bool {
-	switch status {
-	case PostStatusDraft, PostStatusPublished, PostStatusArchived:
-		return true
-	default:
-		return false
+// Validate 校验文章必填字段与状态合法性。
+func (p *Post) Validate() error {
+	if p.Title == "" {
+		return ErrPostTitleRequired
 	}
+	if n := len([]rune(p.Title)); n > 200 {
+		return fmt.Errorf("文章标题长度不能超过 200 个字符，当前 %d", n)
+	}
+	if strings.TrimSpace(p.Content) == "" {
+		return ErrPostContentRequired
+	}
+	switch p.Status {
+	case "", PostStatusDraft, PostStatusPublished, PostStatusArchived:
+	default:
+		return fmt.Errorf("不支持的文章状态: %s", p.Status)
+	}
+	return nil
 }
 
 // IsPublished 判断文章是否已发布。
@@ -127,247 +121,248 @@ func (p *Post) IsPublished() bool {
 	return p.Status == PostStatusPublished
 }
 
-// IsAIGenerated 判断文章是否由 AI 生成。
-func (p *Post) IsAIGenerated() bool {
-	return p.Source == PostSourceAI
+// Publish 将文章标记为已发布（幂等）。
+func (p *Post) Publish() {
+	p.Status = PostStatusPublished
+	if p.PublishedAt == nil {
+		now := time.Now()
+		p.PublishedAt = &now
+	}
 }
 
-// TagList 返回标签切片。
-func (p *Post) TagList() []string {
-	return SplitTags(p.Tags)
+// Unpublish 将文章回退为草稿。
+func (p *Post) Unpublish() {
+	p.Status = PostStatusDraft
+	p.PublishedAt = nil
 }
 
-// SetTags 用切片覆盖标签字段。
-func (p *Post) SetTags(tags []string) {
-	p.Tags = JoinTags(tags)
-}
-
-// SplitTags 将逗号分隔的标签字符串切分为切片。
-func SplitTags(raw string) []string {
-	if strings.TrimSpace(raw) == "" {
-		return []string{}
-	}
-
-	parts := strings.Split(raw, tagSeparator)
-	result := make([]string, 0, len(parts))
-	seen := make(map[string]struct{}, len(parts))
-
-	for _, part := range parts {
-		tag := strings.TrimSpace(part)
-		if tag == "" {
-			continue
-		}
-		key := strings.ToLower(tag)
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		result = append(result, tag)
-	}
-
-	return result
-}
-
-// JoinTags 将标签切片拼接为逗号分隔字符串。
-func JoinTags(tags []string) string {
-	cleaned := make([]string, 0, len(tags))
-	seen := make(map[string]struct{}, len(tags))
-
-	for _, tag := range tags {
-		tag = strings.TrimSpace(tag)
-		if tag == "" {
-			continue
-		}
-		key := strings.ToLower(tag)
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		cleaned = append(cleaned, tag)
-	}
-
-	return strings.Join(cleaned, tagSeparator)
-}
-
-// Slugify 将标题转换为 URL 友好的 slug。
-// 中文等非 ASCII 字符会被丢弃，若结果为空则回退为时间戳。
-func Slugify(title string) string {
-	title = strings.TrimSpace(strings.ToLower(title))
-	if title == "" {
-		return ""
-	}
-
-	var builder strings.Builder
-	lastDash := false
-
-	for _, r := range title {
-		switch {
-		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
-			builder.WriteRune(r)
-			lastDash = false
-		case r == ' ' || r == '-' || r == '_' || r == '/' || r == '.':
-			if !lastDash && builder.Len() > 0 {
-				builder.WriteRune('-')
-				lastDash = true
-			}
-		default:
-			// 忽略其它字符（含中日韩文字）
-		}
-	}
-
-	slug := strings.Trim(builder.String(), "-")
-	if len(slug) > 200 {
-		slug = slug[:200]
-	}
+// EnsureSlug 生成 slug 并写回字段，返回生成结果。
+func (p *Post) EnsureSlug() string {
+	slug := GenerateSlug(p.Title)
 	if slug == "" {
-		slug = "post-" + time.Now().Format("20060102150405")
+		slug = GenerateSlug(time.Now().Format("20060102-150405"))
 	}
-
+	p.Slug = slug
 	return slug
 }
 
-// CountWords 统计 Markdown 正文的字数（忽略空白字符）。
-func CountWords(markdown string) int {
-	count := 0
-	for _, r := range markdown {
-		if unicode.IsSpace(r) {
-			continue
-		}
-		count++
+// IncrementViewCount 浏览量 +1。
+func (p *Post) IncrementViewCount(db *gorm.DB) error {
+	if db == nil || p.ID == 0 {
+		return nil
 	}
-	return count
+	return db.Model(&Post{}).
+		Where("id = ?", p.ID).
+		UpdateColumn("view_count", gorm.Expr("view_count + 1")).Error
 }
 
-// PlainSummary 从 Markdown 正文中截取纯文本摘要。
-func PlainSummary(markdown string, limit int) string {
-	if limit <= 0 {
-		limit = 160
+// SyncCommentCount 重新统计并回写评论数。
+func (p *Post) SyncCommentCount(db *gorm.DB) error {
+	if db == nil || p.ID == 0 {
+		return nil
 	}
-
-	var builder strings.Builder
-	inCodeBlock := false
-
-	for _, line := range strings.Split(markdown, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "```") {
-			inCodeBlock = !inCodeBlock
-			continue
-		}
-		if inCodeBlock {
-			continue
-		}
-		if trimmed == "" {
-			continue
-		}
-
-		text := trimmed
-		text = strings.TrimLeft(text, "#>-*+ ")
-		if idx := strings.Index(text, "]("); idx > 0 && strings.HasPrefix(text, "[") {
-			end := strings.Index(text[idx:], ")")
-			if end > 0 {
-				text = text[1:idx] + " " + text[idx+end+1:]
-			}
-		}
-		text = strings.ReplaceAll(text, "`", "")
-		builder.WriteString(text)
-		builder.WriteString(" ")
-
-		if builder.RuneCountInString(strings.TrimSpace(builder.String())) >= limit {
-			break
-		}
+	var count int64
+	if err := db.Model(&Comment{}).Where("post_id = ?", p.ID).Count(&count).Error; err != nil {
+		return err
 	}
+	p.CommentCount = count
+	return db.Model(&Post{}).Where("id = ?", p.ID).UpdateColumn("comment_count", count).Error
+}
 
-	summary := strings.TrimSpace(builder.String())
-	runes := []rune(summary)
-	if len(runes) > limit {
-		return string(runes[:limit]) + "..."
-	}
-	return summary
+// PostTag 文章-标签关联表。
+type PostTag struct {
+	PostID    uint      `gorm:"column:post_id;primaryKey" json:"post_id"`
+	TagID     uint      `gorm:"column:tag_id;primaryKey" json:"tag_id"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// TableName 指定关联表名。
+func (PostTag) TableName() string {
+	return "post_tags"
 }
 
 // PostQuery 文章列表查询条件。
 type PostQuery struct {
-	Page     int    `form:"page" json:"page"`
-	PageSize int    `form:"page_size" json:"page_size"`
-	Keyword  string `form:"keyword" json:"keyword"`
-	Tag      string `form:"tag" json:"tag"`
-	Category string `form:"category" json:"category"`
-	Status   string `form:"status" json:"status"`
-	Source   string `form:"source" json:"source"`
-	OrderBy  string `form:"order_by" json:"order_by"`
+	Page       int        `json:"page"`
+	PageSize   int        `json:"page_size"`
+	Keyword    string     `json:"keyword"`
+	TagID      uint       `json:"tag_id"`
+	AuthorID   uint       `json:"author_id"`
+	Status     PostStatus `json:"status"`
+	OrderBy    string     `json:"order_by"`
+	Desc       bool       `json:"desc"`
+	WithTags   bool       `json:"with_tags"`
+	WithAuthor bool       `json:"with_author"`
 }
 
-// Normalize 修正分页与排序参数，避免非法值。
+// postOrderWhitelist 允许排序的字段，避免 SQL 注入。
+var postOrderWhitelist = map[string]string{
+	"id":            "id",
+	"title":         "title",
+	"created_at":    "created_at",
+	"updated_at":    "updated_at",
+	"published_at":  "published_at",
+	"view_count":    "view_count",
+	"comment_count": "comment_count",
+}
+
+// Normalize 修正非法的分页与排序参数。
 func (q *PostQuery) Normalize() {
 	if q.Page <= 0 {
 		q.Page = 1
 	}
 	if q.PageSize <= 0 {
-		q.PageSize = 10
+		q.PageSize = DefaultPostPageSize
 	}
-	if q.PageSize > 100 {
-		q.PageSize = 100
+	if q.PageSize > MaxPostPageSize {
+		q.PageSize = MaxPostPageSize
 	}
-
-	switch q.OrderBy {
-	case "created_at", "updated_at", "view_count", "published_at", "title":
-	default:
-		q.OrderBy = "published_at"
-	}
-
 	q.Keyword = strings.TrimSpace(q.Keyword)
-	q.Tag = strings.TrimSpace(q.Tag)
-	q.Category = strings.TrimSpace(q.Category)
-	q.Status = strings.TrimSpace(q.Status)
-	q.Source = strings.TrimSpace(q.Source)
+	if column, ok := postOrderWhitelist[q.OrderBy]; ok {
+		q.OrderBy = column
+	} else {
+		q.OrderBy = "created_at"
+	}
 }
 
 // Offset 返回分页偏移量。
-func (q *PostQuery) Offset() int {
+func (q PostQuery) Offset() int {
+	if q.Page <= 0 {
+		return 0
+	}
 	return (q.Page - 1) * q.PageSize
 }
 
-// Limit 返回单页数量。
-func (q *PostQuery) Limit() int {
-	return q.PageSize
-}
-
-// PostBrief 文章列表项，避免返回完整 Markdown 正文。
-type PostBrief struct {
-	ID          uint       `json:"id"`
-	Title       string     `json:"title"`
-	Slug        string     `json:"slug"`
-	Summary     string     `json:"summary"`
-	Cover       string     `json:"cover"`
-	Tags        []string   `json:"tags"`
-	Category    string     `json:"category"`
-	Author      string     `json:"author"`
-	Status      string     `json:"status"`
-	Source      string     `json:"source"`
-	WordCount   int        `json:"word_count"`
-	ViewCount   int64      `json:"view_count"`
-	PublishedAt *time.Time `json:"published_at"`
-	CreatedAt   time.Time  `json:"created_at"`
-	UpdatedAt   time.Time  `json:"updated_at"`
-}
-
-// NewPostBrief 由 Post 构造列表项。
-func NewPostBrief(p *Post) PostBrief {
-	return PostBrief{
-		ID:          p.ID,
-		Title:       p.Title,
-		Slug:        p.Slug,
-		Summary:     p.Summary,
-		Cover:       p.Cover,
-		Tags:        p.TagList(),
-		Category:    p.Category,
-		Author:      p.Author,
-		Status:      p.Status,
-		Source:      p.Source,
-		WordCount:   p.WordCount,
-		ViewCount:   p.ViewCount,
-		PublishedAt: p.PublishedAt,
-		CreatedAt:   p.CreatedAt,
-		UpdatedAt:   p.UpdatedAt,
+// Direction 返回排序方向 SQL 片段。
+func (q PostQuery) Direction() string {
+	if q.Desc {
+		return "DESC"
 	}
+	return "ASC"
+}
+
+// Apply 将查询条件应用到 gorm.DB。
+func (q PostQuery) Apply(db *gorm.DB) *gorm.DB {
+	query := q
+	query.Normalize()
+
+	if query.Keyword != "" {
+		like := "%" + query.Keyword + "%"
+		db = db.Where("title LIKE ? OR summary LIKE ? OR content LIKE ?", like, like, like)
+	}
+	if query.TagID > 0 {
+		db = db.Where("id IN (SELECT post_id FROM post_tags WHERE tag_id = ?)", query.TagID)
+	}
+	if query.AuthorID > 0 {
+		db = db.Where("author_id = ?", query.AuthorID)
+	}
+	if query.Status != "" {
+		db = db.Where("status = ?", query.Status)
+	}
+	if query.WithTags {
+		db = db.Preload("Tags")
+	}
+	if query.WithAuthor {
+		db = db.Preload("Author")
+	}
+
+	return db.
+		Order(query.OrderBy + " " + query.Direction()).
+		Order("id DESC").
+		Offset(query.Offset()).
+		Limit(query.PageSize)
+}
+
+// PublishedOnly 只查询已发布的文章。
+func PublishedOnly(db *gorm.DB) *gorm.DB {
+	return db.Where("status = ?", PostStatusPublished)
+}
+
+var (
+	postCodeBlockRe  = regexp.MustCompile("(?s)`{3,}.*?`{3,}")
+	postInlineCodeRe = regexp.MustCompile("`[^`\n]*`")
+	postImageRe      = regexp.MustCompile(`!\[[^\]]*\]\([^)]*\)`)
+	postLinkRe       = regexp.MustCompile(`\[([^\]]*)\]\([^)]*\)`)
+	postRefLinkRe    = regexp.MustCompile(`\[[^\]]*\]\[[^\]]*\]`)
+	postHTMLRe       = regexp.MustCompile(`<[^>]*>`)
+	postHRRe         = regexp.MustCompile(`(?m)^\s*([-*_])\s*(?:\1\s*){2,}$`)
+	postHeadingRe    = regexp.MustCompile(`(?m)^\s{0,3}#{1,6}\s*`)
+	postQuoteRe      = regexp.MustCompile(`(?m)^\s{0,3}>\s?`)
+	postListRe       = regexp.MustCompile(`(?m)^\s*(?:[-*+]\s+|\d+\.\s+)`)
+	postEmphasisRe   = regexp.MustCompile(`[*_~]{1,3}`)
+	postSpaceRe      = regexp.MustCompile(`\s+`)
+	slugSepRe        = regexp.MustCompile(`[\s_/\\|.,;:!?]+`)
+	slugDashRe       = regexp.MustCompile(`-{2,}`)
+)
+
+// StripMarkdown 去除 Markdown 语法，返回纯文本。
+func StripMarkdown(markdown string) string {
+	text := postCodeBlockRe.ReplaceAllString(markdown, " ")
+	text = postInlineCodeRe.ReplaceAllString(text, " ")
+	text = postImageRe.ReplaceAllString(text, " ")
+	text = postLinkRe.ReplaceAllString(text, "$1")
+	text = postRefLinkRe.ReplaceAllString(text, " ")
+	text = postHTMLRe.ReplaceAllString(text, " ")
+	text = postHRRe.ReplaceAllString(text, " ")
+	text = postHeadingRe.ReplaceAllString(text, "")
+	text = postQuoteRe.ReplaceAllString(text, "")
+	text = postListRe.ReplaceAllString(text, "")
+	text = postEmphasisRe.ReplaceAllString(text, "")
+	text = postSpaceRe.ReplaceAllString(text, " ")
+	return strings.TrimSpace(text)
+}
+
+// Summarize 从 Markdown 正文中提取指定长度的纯文本摘要。
+func Summarize(markdown string, maxRunes int) string {
+	text := StripMarkdown(markdown)
+	if maxRunes <= 0 {
+		maxRunes = defaultSummaryLen
+	}
+	runes := []rune(text)
+	if len(runes) <= maxRunes {
+		return text
+	}
+	if maxRunes <= 1 {
+		return string(runes[:maxRunes])
+	}
+	return strings.TrimRight(string(runes[:maxRunes-1]), " …...") + "..."
+}
+
+// GenerateSlug 将标题转换为 URL 友好的 slug，支持中文标题。
+func GenerateSlug(input string) string {
+	trimmed := strings.TrimSpace(input)
+	if trimmed == "" {
+		return ""
+	}
+	separated := slugSepRe.ReplaceAllString(strings.ToLower(trimmed), "-")
+
+	var builder strings.Builder
+	for _, r := range separated {
+		switch {
+		case r == '-' || unicode.IsLetter(r) || unicode.IsDigit(r):
+			builder.WriteRune(r)
+		default:
+			builder.WriteRune('-')
+		}
+	}
+
+	slug := slugDashRe.ReplaceAllString(builder.String(), "-")
+	slug = strings.Trim(slug, "-")
+	if slug == "" {
+		return ""
+	}
+
+	runes := []rune(slug)
+	if len(runes) > maxPostSlugRunes {
+		slug = strings.Trim(string(runes[:maxPostSlugRunes]), "-")
+	}
+	return slug
+}
+
+// MigratePosts 自动迁移文章相关表结构。
+func MigratePosts(db *gorm.DB) error {
+	if db == nil {
+		return errors.New("gorm.DB 不能为空")
+	}
+	return db.AutoMigrate(&Post{}, &PostTag{})
 }
