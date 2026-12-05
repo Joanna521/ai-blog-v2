@@ -1,0 +1,9 @@
+# Kilnix PRD
+name: ai-blog-v2
+tech_stack: go-vue3
+description: AI generated blog v2
+created_at: 2026-12-05T22:16:58+08:00
+
+# 待补充的 PRD 内容将在 AI 对话中填充
+entities: []
+apis: []
